@@ -47,6 +47,9 @@ cd sing-box-launcher
 使用 MinGW-w64 和 Ninja：
 
 ```powershell
+# scoop bucket add versions
+# scoop install versions/mingw-winlibs-llvm-ucrt
+
 $root = "$env:USERPROFILE\scoop\apps\mingw-winlibs-llvm-ucrt\current\bin"
 $root = (Resolve-Path $root).Path.Replace('\', '/')
 
