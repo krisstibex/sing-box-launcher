@@ -76,6 +76,7 @@ struct App {
     HICON iconRunning = nullptr;
     HICON iconStopped = nullptr;
     UINT taskbarCreated = 0;
+    UINT activateMessage = 0;  // 第二个实例用它唤起已运行的实例
     ULONGLONG trayRetryTick = 0;
     bool trayAdded = false;
     bool trayV4 = false;
@@ -1147,6 +1148,12 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
         return 0;
     }
 
+    // 另一个实例被启动：显示并置前本实例的窗口（无论它是隐藏在托盘还是被最小化）。
+    if (g.activateMessage && message == g.activateMessage) {
+        ShowFromTray();
+        return 0;
+    }
+
     switch (message) {
     case WM_CREATE: {
         g.window = hwnd;
@@ -1155,6 +1162,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
         // TaskbarCreated，导致 Explorer 重启后托盘图标永久丢失。显式放行。
         if (g.taskbarCreated)
             ChangeWindowMessageFilterEx(hwnd, g.taskbarCreated, MSGFLT_ALLOW, nullptr);
+        if (g.activateMessage)
+            ChangeWindowMessageFilterEx(hwnd, g.activateMessage, MSGFLT_ALLOW, nullptr);
 
         g.title = CreateWindowExW(0, L"STATIC", L"sing-box is stopped",
             WS_CHILD | WS_VISIBLE, 24, 18, 400, 28,
@@ -1338,9 +1347,38 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
     }
     return DefWindowProcW(hwnd, message, wParam, lParam);
 }
+
+void ActivateExistingInstance() {
+    // 第一个实例可能还在创建窗口，最多等 3 秒。
+    for (int i = 0; i < 30; ++i) {
+        HWND existing = FindWindowW(kWindowClass, nullptr);  // 隐藏的窗口也能找到
+        if (existing) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(existing, &pid);
+            AllowSetForegroundWindow(pid);  // 让对方有权把窗口置前
+            PostMessageW(existing, g.activateMessage, 0, 0);
+            return;
+        }
+        Sleep(100);
+    }
+}
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
+    // 单实例：必须放在最前面，这样第二个实例不会读写配置、也不会弹任何对话框。
+    g.activateMessage = RegisterWindowMessageW(L"sing-box.Launcher.Activate");
+    SetLastError(0);
+    HANDLE instanceMutex = CreateMutexW(
+        nullptr, FALSE, L"Local\\sing-box-launcher.SingleInstance");
+    const DWORD mutexError = GetLastError();
+    // 已存在；或者对方是管理员权限创建的、本实例无权打开（ACCESS_DENIED），同样视为已运行。
+    if (mutexError == ERROR_ALREADY_EXISTS ||
+        (!instanceMutex && mutexError == ERROR_ACCESS_DENIED)) {
+        ActivateExistingInstance();
+        if (instanceMutex) CloseHandle(instanceMutex);
+        return 0;
+    }
+
     try {
         g.baseDirectory = GetExecutableDirectory();
     } catch (const std::exception& error) {
@@ -1387,5 +1425,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
+    if (instanceMutex) CloseHandle(instanceMutex);
     return static_cast<int>(message.wParam);
 }
