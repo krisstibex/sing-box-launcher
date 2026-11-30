@@ -1,0 +1,33 @@
+{
+    "application": {
+        "name": "sing-box",
+        "executable": "./sing-box.exe",
+        "working_directory": ".",
+        "arguments": [
+            "run",
+            "-D",
+            ".",
+            "-c",
+            "./config.json"
+        ]
+    },
+    "startup": {
+        "enabled": true,
+        "show_console": false
+    },
+    "shutdown": {
+        "method": "ctrl_c",
+        "timeout_ms": 5000,
+        "force_kill": true
+    },
+    "launcher": {
+        "stop_on_exit": true,
+        "minimize_to_tray": true,
+        "poll_interval_ms": 300
+    },
+    "logging": {
+        "enabled": true,
+        "file": "./sing-box.log",
+        "auto_scroll": true
+    }
+}
