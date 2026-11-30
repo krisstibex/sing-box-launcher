@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -25,6 +26,7 @@ constexpr UINT kTrayMessage = WM_APP + 1;
 constexpr UINT kStopDoneMessage = WM_APP + 2;
 constexpr UINT kHideToTrayMessage = WM_APP + 3;
 constexpr UINT_PTR kTimerId = 1;
+constexpr UINT kPollIntervalMs = 300;  // 日志刷新/进程检测间隔
 
 constexpr int kMenuShow = 2001;
 constexpr int kMenuStart = 2002;
@@ -36,26 +38,21 @@ constexpr std::uint64_t kMaxCatchUpBytes = 256 * 1024; // 单次最多追赶的�
 constexpr std::uint64_t kInitialTailBytes = 64 * 1024; // 启动时只读日志尾部
 constexpr ULONGLONG kTrayRetryMs = 3000;
 
+// 与 launcher.json 一一对应的扁平配置。
 struct Config {
-    std::wstring name = L"sing-box";
-    std::wstring executable = L"./sing-box.exe";
+    std::wstring executable = L"sing-box.exe";
+    std::vector<std::wstring> arguments = {L"run", L"-c", L"config.json"};
     std::wstring workingDirectory = L".";
-    std::vector<std::wstring> arguments;
-
-    bool enabled = true;
     bool showConsole = false;
 
-    std::wstring shutdownMethod = L"ctrl_c";
-    DWORD timeoutMs = 5000;
-    bool forceKill = true;
-
-    bool stopOnExit = true;
-    bool minimizeToTray = true;
-    DWORD pollIntervalMs = 300;
-
-    bool loggingEnabled = true;
-    std::wstring logFile = L"./sing-box.log";
+    std::wstring logFile = L"sing-box.log";  // 为空表示不记录日志
     bool autoScroll = true;
+
+    bool minimizeToTray = true;
+    bool stopOnExit = true;
+    DWORD stopTimeoutMs = 5000;              // 0 = 立即强制结束
+
+    bool loggingEnabled = true;              // 由 logFile 是否为空推导
 };
 
 struct App {
@@ -68,6 +65,7 @@ struct App {
     HWND autoScrollButton = nullptr;
 
     Config config;
+    std::wstring startupNotice;  // 启动时需要显示在日志框里的提示
     fs::path baseDirectory;
     fs::path absoluteLogFile;
 
@@ -201,57 +199,144 @@ void ShowError(const std::wstring& message) {
                 MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
 }
 
+// 程序同目录下没有配置文件时自动生成的默认配置。
+// 注释仅用英文，避免源码编码不同导致生成的文件乱码。
+constexpr char kDefaultConfig[] = R"JSON({
+    // Program to launch. A relative path is resolved against "working_directory".
+    "executable": "sing-box.exe",
+
+    // Command-line arguments passed to the program.
+    "arguments": ["run", "-c", "config.json"],
+
+    // Working directory. A relative path is resolved against this launcher's folder.
+    "working_directory": ".",
+
+    // Show the program's own console window.
+    "show_console": false,
+
+    // File that receives the program's output and is shown in the launcher.
+    // Use "" to disable logging.
+    "log_file": "sing-box.log",
+
+    // Keep the log view scrolled to the newest line.
+    "auto_scroll": true,
+
+    // Closing or minimizing the window hides it to the tray.
+    "minimize_to_tray": true,
+
+    // Stop the program when the launcher exits.
+    "stop_on_exit": true,
+
+    // On stop: ask the program to exit and wait this many milliseconds,
+    // then kill it. 0 = kill immediately.
+    "stop_timeout_ms": 5000
+}
+)JSON";
+
+bool WriteTextFile(const fs::path& path, const std::string& text) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    return static_cast<bool>(out);
+}
+
+// 旧版嵌套格式（application/startup/shutdown/launcher/logging）-> 新版扁平格式。
+std::string MigrateLegacyConfig(const json& old) {
+    const json application = old.value("application", json::object());
+    const json startup = old.value("startup", json::object());
+    const json shutdown = old.value("shutdown", json::object());
+    const json launcher = old.value("launcher", json::object());
+    const json logging = old.value("logging", json::object());
+
+    nlohmann::ordered_json out;
+    out["executable"] = application.value("executable", "sing-box.exe");
+    out["arguments"] = application.value("arguments", json::array());
+    out["working_directory"] = application.value("working_directory", ".");
+    out["show_console"] = startup.value("show_console", false);
+    out["log_file"] = logging.value("enabled", true)
+        ? logging.value("file", "sing-box.log") : std::string();
+    out["auto_scroll"] = logging.value("auto_scroll", true);
+    out["minimize_to_tray"] = launcher.value("minimize_to_tray", true);
+    out["stop_on_exit"] = launcher.value("stop_on_exit", true);
+    out["stop_timeout_ms"] =
+        shutdown.value("method", "ctrl_c") == "terminate"
+            ? 0 : shutdown.value("timeout_ms", 5000);
+    return out.dump(4) + "\n";
+}
+
 bool LoadConfig() {
+    const fs::path path = g.baseDirectory / L"launcher.json";
     try {
-        std::ifstream stream(g.baseDirectory / L"launcher.json");
-        if (!stream) throw std::runtime_error("Cannot open launcher.json");
-        const json root = json::parse(stream);
+        std::string text;
+        std::error_code ec;
 
-        const json application = root.at("application");
-        const json startup = root.value("startup", json::object());
-        const json shutdown = root.value("shutdown", json::object());
-        const json launcher = root.value("launcher", json::object());
-        const json logging = root.value("logging", json::object());
-
-        g.config.name = JsonString(application, "name", "sing-box");
-        g.config.executable = JsonString(application, "executable", "./sing-box.exe");
-        g.config.workingDirectory = JsonString(application, "working_directory", ".");
-        g.config.arguments.clear();
-
-        for (const auto& arg : application.value("arguments", json::array())) {
-            if (!arg.is_string())
-                throw std::runtime_error("application.arguments must contain strings");
-            g.config.arguments.push_back(Utf8ToWide(arg.get<std::string>()));
+        if (!fs::exists(path, ec)) {
+            // 没有配置文件：生成默认配置；写入失败（只读目录等）则仅在内存中使用默认值。
+            text = kDefaultConfig;
+            g.startupNotice += WriteTextFile(path, text)
+                ? L"[Launcher] launcher.json not found - a default one was created.\r\n"
+                : L"[Launcher] launcher.json not found and could not be created; using defaults.\r\n";
+        } else {
+            std::ifstream stream(path, std::ios::binary);
+            if (!stream) throw std::runtime_error("Cannot open file");
+            text.assign(std::istreambuf_iterator<char>(stream),
+                        std::istreambuf_iterator<char>());
+            if (text.size() >= 3 && text.compare(0, 3, "\xEF\xBB\xBF") == 0)
+                text.erase(0, 3);  // UTF-8 BOM
         }
 
-        g.config.enabled = startup.value("enabled", true);
-        g.config.showConsole = startup.value("show_console", false);
+        // 允许 // 和 /* */ 注释（需要 json.hpp >= 3.9）。
+        json root = json::parse(text, nullptr, true, true);
+        if (!root.is_object())
+            throw std::runtime_error("The file must contain a JSON object");
 
-        g.config.shutdownMethod = JsonString(shutdown, "method", "ctrl_c");
-        g.config.timeoutMs = shutdown.value("timeout_ms", DWORD(5000));
-        g.config.forceKill = shutdown.value("force_kill", true);
+        if (root.contains("application")) {
+            // 检测到旧版格式：自动迁移，并把旧文件备份为 launcher.json.bak。
+            const std::string migrated = MigrateLegacyConfig(root);
+            root = json::parse(migrated);
+            std::error_code copyError;
+            fs::copy_file(path, fs::path(path.wstring() + L".bak"),
+                          fs::copy_options::overwrite_existing, copyError);
+            g.startupNotice += WriteTextFile(path, migrated)
+                ? L"[Launcher] Old launcher.json upgraded to the new format (backup: launcher.json.bak).\r\n"
+                : L"[Launcher] Old launcher.json was read but could not be upgraded on disk.\r\n";
+        }
 
-        g.config.stopOnExit = launcher.value("stop_on_exit", true);
-        g.config.minimizeToTray = launcher.value("minimize_to_tray", true);
-        g.config.pollIntervalMs = std::clamp(
-            launcher.value("poll_interval_ms", DWORD(300)), DWORD(100), DWORD(10000));
+        Config config;  // 以默认值为起点，缺失的键保持默认
+        config.executable = JsonString(root, "executable", "sing-box.exe");
+        config.workingDirectory = JsonString(root, "working_directory", ".");
+        config.showConsole = root.value("show_console", false);
+        config.logFile = JsonString(root, "log_file", "sing-box.log");
+        config.loggingEnabled = !config.logFile.empty();
+        config.autoScroll = root.value("auto_scroll", true);
+        config.minimizeToTray = root.value("minimize_to_tray", true);
+        config.stopOnExit = root.value("stop_on_exit", true);
+        config.stopTimeoutMs = static_cast<DWORD>(
+            std::clamp<long long>(root.value("stop_timeout_ms", 5000LL), 0, 600000));
 
-        g.config.loggingEnabled = logging.value("enabled", true);
-        g.config.logFile = JsonString(logging, "file", "./sing-box.log");
-        g.config.autoScroll = logging.value("auto_scroll", true);
+        if (root.contains("arguments")) {
+            const json& args = root.at("arguments");
+            if (!args.is_array())
+                throw std::runtime_error("\"arguments\" must be an array of strings");
+            config.arguments.clear();
+            for (const auto& arg : args) {
+                if (!arg.is_string())
+                    throw std::runtime_error("\"arguments\" must be an array of strings");
+                config.arguments.push_back(Utf8ToWide(arg.get<std::string>()));
+            }
+        }
 
-        g.config.timeoutMs = std::min(g.config.timeoutMs, DWORD(600000));
-        if (g.config.executable.empty())
-            throw std::runtime_error("application.executable cannot be empty");
-        if (g.config.shutdownMethod != L"ctrl_c" &&
-            g.config.shutdownMethod != L"terminate")
-            throw std::runtime_error("shutdown.method must be ctrl_c or terminate");
+        if (config.executable.empty())
+            throw std::runtime_error("\"executable\" cannot be empty");
 
-        g.absoluteLogFile = ResolvePath(g.config.logFile);
+        g.config = std::move(config);
+        g.absoluteLogFile = g.config.loggingEnabled
+            ? ResolvePath(g.config.logFile) : fs::path();
         g.autoScroll = g.config.autoScroll;
         return true;
     } catch (const std::exception& error) {
-        ShowError(Utf8ToWide(error.what()));
+        ShowError(L"Invalid launcher.json:\r\n" + path.wstring() +
+                  L"\r\n\r\n" + Utf8ToWide(error.what()));
         return false;
     }
 }
@@ -478,10 +563,6 @@ HANDLE CreateProcessJob() {
 
 bool StartProcess() {
     if (g.running || g.shuttingDown) return g.running;
-    if (!g.config.enabled) {
-        ShowError(L"Starting sing-box is disabled in launcher.json.");
-        return false;
-    }
 
     HANDLE logHandle = INVALID_HANDLE_VALUE;
     HANDLE nullInput = INVALID_HANDLE_VALUE;
@@ -701,9 +782,9 @@ void BeginStop(bool exitAfter) {
     auto request = std::make_unique<StopRequest>();
     request->window = g.window;
     request->pid = g.process.dwProcessId;
-    request->terminate = g.config.shutdownMethod == L"terminate";
-    request->timeoutMs = g.config.timeoutMs;
-    request->forceKill = g.config.forceKill;
+    request->terminate = g.config.stopTimeoutMs == 0;
+    request->timeoutMs = g.config.stopTimeoutMs;
+    request->forceKill = true;  // 超时后总是强制结束，否则进程可能永远停不下来
 
     // 给工作线程复制一份句柄，避免与 UI 线程关闭句柄产生竞争。
     HANDLE self = GetCurrentProcess();
@@ -824,7 +905,7 @@ LRESULT CALLBACK ToggleProc(HWND hwnd, UINT message,
     case WM_LBUTTONDOWN:
         // 只有在开关上按下，才允许随后的松开触发切换。
         // 否则从托盘点开窗口时，落在开关上的"松开"会被误当成点击而启动 sing-box。
-        if (!g.shuttingDown && g.config.enabled) {
+        if (!g.shuttingDown) {
             g.togglePressed = true;
             SetCapture(hwnd);
         }
@@ -840,7 +921,7 @@ LRESULT CALLBACK ToggleProc(HWND hwnd, UINT message,
         const POINT point{static_cast<short>(LOWORD(lParam)),
                           static_cast<short>(HIWORD(lParam))};
         if (wasPressed && PtInRect(&client, point) &&
-            !g.shuttingDown && g.config.enabled)
+            !g.shuttingDown)
             SendMessageW(GetParent(hwnd), WM_COMMAND,
                          MAKEWPARAM(1001, BN_CLICKED),
                          reinterpret_cast<LPARAM>(hwnd));
@@ -851,7 +932,7 @@ LRESULT CALLBACK ToggleProc(HWND hwnd, UINT message,
         return 0;
     case WM_KEYDOWN:
         if (wParam == VK_SPACE) {
-            if (!(lParam & (1 << 30)) && !g.shuttingDown && g.config.enabled)
+            if (!(lParam & (1 << 30)) && !g.shuttingDown)
                 SendMessageW(GetParent(hwnd), WM_COMMAND,
                              MAKEWPARAM(1001, BN_CLICKED),
                              reinterpret_cast<LPARAM>(hwnd));
@@ -981,14 +1062,13 @@ void UpdateUI() {
     if (!g.window) return;
 
     if (g.toggle) {
-        EnableWindow(g.toggle, !g.shuttingDown && g.config.enabled);
+        EnableWindow(g.toggle, !g.shuttingDown);
         InvalidateRect(g.toggle, nullptr, TRUE);
     }
     if (g.status) {
         SetWindowTextW(g.status,
             g.shuttingDown ? L"Stopping..." :
-            g.running ? L"Running" :
-            g.config.enabled ? L"Stopped" : L"Disabled");
+            g.running ? L"Running" : L"Stopped");
     }
     if (g.title) {
         SetWindowTextW(g.title,
@@ -1115,9 +1195,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
 
         LayoutControls(hwnd);
         OpenLogReader();
-        SetTimer(hwnd, kTimerId, g.config.pollIntervalMs, nullptr);
+        SetTimer(hwnd, kTimerId, kPollIntervalMs, nullptr);
         AddTrayIcon();
         UpdateUI();
+        if (!g.startupNotice.empty()) AppendLog(g.startupNotice);
         return 0;
     }
     case WM_SIZE:
