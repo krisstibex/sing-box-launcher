@@ -82,6 +82,7 @@ struct App {
     bool trayAdded = false;
     bool trayV4 = false;
     bool menuOpen = false;
+    bool togglePressed = false;
 
     bool running = false;
     bool shuttingDown = false;
@@ -284,8 +285,12 @@ void AppendLog(const std::wstring& text) {
                  reinterpret_cast<LPARAM>(text.c_str()));
     g.logLength += text.size();
 
+    // 必须先恢复重绘再滚动：重绘关闭期间 EDIT 的滚动请求不会真正生效，
+    // 这是上一版自动滚动失效的原因。
+    SendMessageW(g.log, WM_SETREDRAW, TRUE, 0);
+
     if (g.autoScroll) {
-        SendMessageW(g.log, EM_SCROLLCARET, 0, 0);
+        SendMessageW(g.log, WM_VSCROLL, SB_BOTTOM, 0);
     } else {
         // 关闭自动滚动时保持用户当前的阅读位置。
         const int now = static_cast<int>(
@@ -293,8 +298,6 @@ void AppendLog(const std::wstring& text) {
         if (now != firstVisible)
             SendMessageW(g.log, EM_LINESCROLL, 0, firstVisible - now);
     }
-
-    SendMessageW(g.log, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(g.log, nullptr, FALSE);
 }
 
@@ -411,6 +414,28 @@ void ReadLogFile() {
         AppendLog(NormalizeNewlines(Utf8ToWide(data.substr(0, usable))));
 }
 
+void ResetLogView() {
+    if (g.log) {
+        SetWindowTextW(g.log, L"");
+        g.logLength = 0;
+    }
+    g.utf8Carry.clear();
+    g.logLastCR = false;
+    g.logNeedsAlign = false;
+
+    // 每次启动都重新打开读取句柄。旧句柄在日志文件被删除/重建/目录刚创建时
+    // 会指向一个不再增长的旧文件（或根本没打开成功），表现为：日志文件正常，
+    // 但界面里只有启动器自己的消息。此时 StartProcess 已保证文件和目录存在。
+    CloseLogReader();
+    OpenLogReader();
+    if (g.logReader != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER size{};
+        g.logOffset = GetFileSizeEx(g.logReader, &size)
+            ? static_cast<std::uint64_t>(size.QuadPart) : 0;
+        g.logNeedsAlign = false;
+    }
+}
+
 bool IsProcessAlive() {
     return g.running && g.process.hProcess &&
         WaitForSingleObject(g.process.hProcess, 0) == WAIT_TIMEOUT;
@@ -505,6 +530,10 @@ bool StartProcess() {
             SetHandleInformation(nullInput, HANDLE_FLAG_INHERIT,
                                  HANDLE_FLAG_INHERIT);
         }
+
+        // 每次启动都清空终端视图，并让日志读取位置跳到文件末尾，
+        // 这样界面上只显示本次运行的输出。必须在子进程恢复运行之前完成。
+        ResetLogView();
 
         std::wstring commandLine = QuoteArgument(executable.wstring());
         for (const auto& arg : g.config.arguments) {
@@ -793,18 +822,39 @@ LRESULT CALLBACK ToggleProc(HWND hwnd, UINT message,
     case WM_ERASEBKGND:
         return 1;
     case WM_LBUTTONDOWN:
+        // 只有在开关上按下，才允许随后的松开触发切换。
+        // 否则从托盘点开窗口时，落在开关上的"松开"会被误当成点击而启动 sing-box。
+        if (!g.shuttingDown && g.config.enabled) {
+            g.togglePressed = true;
+            SetCapture(hwnd);
+        }
         SetFocus(hwnd);
         return 0;
-    case WM_LBUTTONUP:
-        if (!g.shuttingDown && g.config.enabled)
+    case WM_LBUTTONUP: {
+        const bool wasPressed = g.togglePressed;
+        g.togglePressed = false;
+        if (GetCapture() == hwnd) ReleaseCapture();
+
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        const POINT point{static_cast<short>(LOWORD(lParam)),
+                          static_cast<short>(HIWORD(lParam))};
+        if (wasPressed && PtInRect(&client, point) &&
+            !g.shuttingDown && g.config.enabled)
             SendMessageW(GetParent(hwnd), WM_COMMAND,
                          MAKEWPARAM(1001, BN_CLICKED),
                          reinterpret_cast<LPARAM>(hwnd));
         return 0;
+    }
+    case WM_CAPTURECHANGED:
+        g.togglePressed = false;
+        return 0;
     case WM_KEYDOWN:
-        if (wParam == VK_SPACE || wParam == VK_RETURN) {
-            if (!(lParam & (1 << 30)))  // 忽略按键自动重复，防止连续开关
-                SendMessageW(hwnd, WM_LBUTTONUP, 0, 0);
+        if (wParam == VK_SPACE) {
+            if (!(lParam & (1 << 30)) && !g.shuttingDown && g.config.enabled)
+                SendMessageW(GetParent(hwnd), WM_COMMAND,
+                             MAKEWPARAM(1001, BN_CLICKED),
+                             reinterpret_cast<LPARAM>(hwnd));
             return 0;
         }
         break;
@@ -1106,11 +1156,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
         case 1004:
             g.autoScroll = SendMessageW(
                 g.autoScrollButton, BM_GETCHECK, 0, 0) == BST_CHECKED;
-            if (g.autoScroll) {
-                SendMessageW(g.log, EM_SETSEL, static_cast<WPARAM>(g.logLength),
-                             static_cast<LPARAM>(g.logLength));
-                SendMessageW(g.log, EM_SCROLLCARET, 0, 0);
-            }
+            if (g.autoScroll)
+                SendMessageW(g.log, WM_VSCROLL, SB_BOTTOM, 0);
             return 0;
         case kMenuShow:
             ShowFromTray();
