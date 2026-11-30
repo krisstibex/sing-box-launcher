@@ -4,9 +4,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -20,12 +22,19 @@ namespace {
 constexpr wchar_t kWindowClass[] = L"sing-box.Launcher.Window";
 constexpr wchar_t kToggleClass[] = L"sing-box.Launcher.Toggle";
 constexpr UINT kTrayMessage = WM_APP + 1;
+constexpr UINT kStopDoneMessage = WM_APP + 2;
+constexpr UINT kHideToTrayMessage = WM_APP + 3;
 constexpr UINT_PTR kTimerId = 1;
 
 constexpr int kMenuShow = 2001;
 constexpr int kMenuStart = 2002;
 constexpr int kMenuStop = 2003;
 constexpr int kMenuExit = 2004;
+
+constexpr size_t kMaxLogChars = 400000;               // 日志框最大字符数
+constexpr std::uint64_t kMaxCatchUpBytes = 256 * 1024; // 单次最多追赶的日志量
+constexpr std::uint64_t kInitialTailBytes = 64 * 1024; // 启动时只读日志尾部
+constexpr ULONGLONG kTrayRetryMs = 3000;
 
 struct Config {
     std::wstring name = L"sing-box";
@@ -66,18 +75,34 @@ struct App {
     HANDLE job = nullptr;
 
     NOTIFYICONDATAW tray{};
+    HICON iconRunning = nullptr;
+    HICON iconStopped = nullptr;
+    UINT taskbarCreated = 0;
+    ULONGLONG trayRetryTick = 0;
     bool trayAdded = false;
+    bool trayV4 = false;
+    bool menuOpen = false;
+
     bool running = false;
     bool shuttingDown = false;
     bool exitRequested = false;
+    bool exitAfterStop = false;
     bool autoScroll = true;
 
     HANDLE logReader = INVALID_HANDLE_VALUE;
     std::uint64_t logOffset = 0;
     std::string utf8Carry;
+    bool logNeedsAlign = false;
+    bool logLastCR = false;
+    size_t logLength = 0;
 };
 
 App g;
+
+void UpdateUI();
+void UpdateTrayIcon();
+void AddTrayIcon();
+void RemoveTrayIcon();
 
 std::wstring Utf8ToWide(const std::string& value) {
     if (value.empty()) return {};
@@ -99,6 +124,27 @@ std::wstring Utf8ToWide(const std::string& value) {
     MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
         static_cast<int>(value.size()), result.data(), needed);
     return result;
+}
+
+// EDIT 控件只认 \r\n；sing-box 写出的是 \n，需要转换。同时去掉 NUL，
+// 否则 EM_REPLACESEL 会在 NUL 处截断整段文本。
+std::wstring NormalizeNewlines(const std::wstring& in) {
+    std::wstring out;
+    out.reserve(in.size() + in.size() / 16);
+    for (wchar_t ch : in) {
+        if (ch == L'\0') continue;
+        if (ch == L'\r') {
+            out += L"\r\n";
+            g.logLastCR = true;
+        } else if (ch == L'\n') {
+            if (!g.logLastCR) out += L"\r\n";
+            g.logLastCR = false;
+        } else {
+            g.logLastCR = false;
+            out.push_back(ch);
+        }
+    }
+    return out;
 }
 
 std::wstring JsonString(const json& object, const char* key,
@@ -147,8 +193,11 @@ fs::path ResolvePath(const std::wstring& value) {
 }
 
 void ShowError(const std::wstring& message) {
-    MessageBoxW(g.window, message.c_str(), L"sing-box Launcher",
-                MB_OK | MB_ICONERROR);
+    // 窗口隐藏到托盘时不能把它当 owner，否则对话框可能躲在后面。
+    HWND owner = (g.window && IsWindowVisible(g.window) && !IsIconic(g.window))
+        ? g.window : nullptr;
+    MessageBoxW(owner, message.c_str(), L"sing-box Launcher",
+                MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
 }
 
 bool LoadConfig() {
@@ -209,20 +258,44 @@ bool LoadConfig() {
 void AppendLog(const std::wstring& text) {
     if (!g.log || text.empty()) return;
 
-    int length = GetWindowTextLengthW(g.log);
-    if (length > 450000) {
-        SetWindowTextW(g.log, L"[Earlier entries omitted from viewer]\r\n");
-        length = GetWindowTextLengthW(g.log);
+    SendMessageW(g.log, WM_SETREDRAW, FALSE, 0);
+    int firstVisible = static_cast<int>(
+        SendMessageW(g.log, EM_GETFIRSTVISIBLELINE, 0, 0));
+
+    // 超出上限：删掉前一半（按行），而不是整框清空。
+    if (g.logLength + text.size() > kMaxLogChars) {
+        const int lines = static_cast<int>(
+            SendMessageW(g.log, EM_GETLINECOUNT, 0, 0));
+        const int cutLine = lines / 2;
+        const int cut = static_cast<int>(
+            SendMessageW(g.log, EM_LINEINDEX, cutLine, 0));
+        if (cut > 0) {
+            SendMessageW(g.log, EM_SETSEL, 0, cut);
+            SendMessageW(g.log, EM_REPLACESEL, FALSE,
+                         reinterpret_cast<LPARAM>(L""));
+            firstVisible = std::max(0, firstVisible - cutLine);
+        }
+        g.logLength = static_cast<size_t>(GetWindowTextLengthW(g.log));
     }
 
-    SendMessageW(g.log, EM_SETSEL, static_cast<WPARAM>(length),
-                 static_cast<LPARAM>(length));
+    SendMessageW(g.log, EM_SETSEL, static_cast<WPARAM>(g.logLength),
+                 static_cast<LPARAM>(g.logLength));
     SendMessageW(g.log, EM_REPLACESEL, FALSE,
                  reinterpret_cast<LPARAM>(text.c_str()));
+    g.logLength += text.size();
 
     if (g.autoScroll) {
         SendMessageW(g.log, EM_SCROLLCARET, 0, 0);
+    } else {
+        // 关闭自动滚动时保持用户当前的阅读位置。
+        const int now = static_cast<int>(
+            SendMessageW(g.log, EM_GETFIRSTVISIBLELINE, 0, 0));
+        if (now != firstVisible)
+            SendMessageW(g.log, EM_LINESCROLL, 0, firstVisible - now);
     }
+
+    SendMessageW(g.log, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(g.log, nullptr, FALSE);
 }
 
 void OpenLogReader() {
@@ -237,7 +310,15 @@ void OpenLogReader() {
         AppendLog(L"[Launcher] Could not open log file for viewing.\r\n");
         return;
     }
+
+    // 只显示日志尾部，避免启动时把巨大的历史日志全部塞进编辑框。
     g.logOffset = 0;
+    LARGE_INTEGER size{};
+    if (GetFileSizeEx(g.logReader, &size) &&
+        static_cast<std::uint64_t>(size.QuadPart) > kInitialTailBytes) {
+        g.logOffset = static_cast<std::uint64_t>(size.QuadPart) - kInitialTailBytes;
+        g.logNeedsAlign = true;
+    }
 }
 
 void CloseLogReader() {
@@ -253,29 +334,53 @@ void ReadLogFile() {
 
     LARGE_INTEGER size{};
     if (!GetFileSizeEx(g.logReader, &size)) return;
+    const std::uint64_t fileSize = static_cast<std::uint64_t>(size.QuadPart);
 
     // Handle log rotation/truncation.
-    if (static_cast<std::uint64_t>(size.QuadPart) < g.logOffset) {
+    if (fileSize < g.logOffset) {
         g.logOffset = 0;
         g.utf8Carry.clear();
     }
-    if (static_cast<std::uint64_t>(size.QuadPart) == g.logOffset) return;
+    if (fileSize == g.logOffset) return;
+
+    // 积压太多（例如窗口隐藏期间）时只追最近一段，防止界面卡死。
+    if (fileSize - g.logOffset > kMaxCatchUpBytes) {
+        g.logOffset = fileSize - kMaxCatchUpBytes;
+        g.utf8Carry.clear();
+        g.logNeedsAlign = true;
+    }
 
     LARGE_INTEGER position{};
     position.QuadPart = static_cast<LONGLONG>(g.logOffset);
     if (!SetFilePointerEx(g.logReader, position, nullptr, FILE_BEGIN)) return;
 
-    std::array<char, 8192> buffer{};
-    DWORD bytesRead = 0;
-    if (!ReadFile(g.logReader, buffer.data(),
-                  static_cast<DWORD>(buffer.size()), &bytesRead, nullptr) ||
-        bytesRead == 0)
-        return;
-
-    g.logOffset += bytesRead;
-    std::string data = g.utf8Carry;
-    data.append(buffer.data(), bytesRead);
+    static std::array<char, 65536> buffer;
+    std::string data = std::move(g.utf8Carry);
     g.utf8Carry.clear();
+
+    // 一次 tick 读到 EOF（原来每次只读 8KB，日志量大时会越拖越慢）。
+    std::uint64_t remaining = fileSize - g.logOffset;
+    while (remaining > 0) {
+        const DWORD toRead = static_cast<DWORD>(
+            std::min<std::uint64_t>(remaining, buffer.size()));
+        DWORD bytesRead = 0;
+        if (!ReadFile(g.logReader, buffer.data(), toRead, &bytesRead, nullptr) ||
+            bytesRead == 0)
+            break;
+        data.append(buffer.data(), bytesRead);
+        g.logOffset += bytesRead;
+        remaining -= bytesRead;
+    }
+
+    // 从文件中间开始读时，丢弃开头被截断的 UTF-8 续字节。
+    if (g.logNeedsAlign && !data.empty()) {
+        size_t skip = 0;
+        while (skip < data.size() &&
+               (static_cast<unsigned char>(data[skip]) & 0xC0) == 0x80)
+            ++skip;
+        data.erase(0, skip);
+        g.logNeedsAlign = false;
+    }
 
     // Keep a possible incomplete UTF-8 sequence at the end for the next read.
     size_t usable = data.size();
@@ -303,7 +408,7 @@ void ReadLogFile() {
         g.utf8Carry.assign(data.data() + usable, data.size() - usable);
 
     if (usable > 0)
-        AppendLog(Utf8ToWide(data.substr(0, usable)));
+        AppendLog(NormalizeNewlines(Utf8ToWide(data.substr(0, usable))));
 }
 
 bool IsProcessAlive() {
@@ -347,7 +452,7 @@ HANDLE CreateProcessJob() {
 }
 
 bool StartProcess() {
-    if (g.running) return true;
+    if (g.running || g.shuttingDown) return g.running;
     if (!g.config.enabled) {
         ShowError(L"Starting sing-box is disabled in launcher.json.");
         return false;
@@ -389,17 +494,17 @@ bool StartProcess() {
 
             SetHandleInformation(logHandle, HANDLE_FLAG_INHERIT,
                                  HANDLE_FLAG_INHERIT);
+
+            nullInput = CreateFileW(
+                L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+
+            if (nullInput == INVALID_HANDLE_VALUE)
+                throw std::runtime_error("Cannot open NUL input handle");
+
+            SetHandleInformation(nullInput, HANDLE_FLAG_INHERIT,
+                                 HANDLE_FLAG_INHERIT);
         }
-
-        nullInput = CreateFileW(
-            L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-
-        if (nullInput == INVALID_HANDLE_VALUE)
-            throw std::runtime_error("Cannot open NUL input handle");
-
-        SetHandleInformation(nullInput, HANDLE_FLAG_INHERIT,
-                             HANDLE_FLAG_INHERIT);
 
         std::wstring commandLine = QuoteArgument(executable.wstring());
         for (const auto& arg : g.config.arguments) {
@@ -410,7 +515,8 @@ bool StartProcess() {
         STARTUPINFOW si{};
         si.cb = sizeof(si);
         si.dwFlags = STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_HIDE;
+        // show_console 配置原先从未生效。
+        si.wShowWindow = g.config.showConsole ? SW_SHOWNORMAL : SW_HIDE;
 
         if (g.config.loggingEnabled) {
             si.dwFlags |= STARTF_USESTDHANDLES;
@@ -421,12 +527,13 @@ bool StartProcess() {
 
         DWORD flags = CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED;
 
-        // A console is allocated by the launcher and inherited by sing-box.
-        // Do not use CREATE_NO_WINDOW: CTRL_BREAK_EVENT needs a console.
+        // The child gets its own (hidden) console. Do not use CREATE_NO_WINDOW:
+        // the stop path attaches to that console to deliver CTRL_BREAK_EVENT.
         const BOOL created = CreateProcessW(
             executable.c_str(), commandLine.data(),
-            nullptr, nullptr, TRUE, flags, nullptr,
-            workingDirectory.c_str(), &si, &pi);
+            nullptr, nullptr,
+            g.config.loggingEnabled ? TRUE : FALSE,
+            flags, nullptr, workingDirectory.c_str(), &si, &pi);
 
         if (logHandle != INVALID_HANDLE_VALUE) {
             CloseHandle(logHandle);
@@ -492,38 +599,139 @@ bool StartProcess() {
     }
 }
 
-bool StopProcess() {
-    if (!g.running) return true;
+// ---------------------------------------------------------------------------
+// 异步停止：所有阻塞等待都放到工作线程里，UI 线程（含托盘消息）不再被卡住。
+// ---------------------------------------------------------------------------
+struct StopRequest {
+    HWND window = nullptr;
+    HANDLE process = nullptr;
+    HANDLE job = nullptr;
+    DWORD pid = 0;
+    bool terminate = false;
+    DWORD timeoutMs = 5000;
+    bool forceKill = true;
+};
 
-    g.shuttingDown = true;
-    UpdateWindow(g.window);
-
-    if (g.config.shutdownMethod == L"terminate") {
-        if (g.job) TerminateJobObject(g.job, 0);
-    } else {
-        // CTRL_BREAK_EVENT is sent to the dedicated process group.
-        // Windows does not support reliable targeted CTRL_C_EVENT delivery.
-        GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, g.process.dwProcessId);
-        WaitForSingleObject(g.process.hProcess, g.config.timeoutMs);
-    }
-
-    bool exited = WaitForSingleObject(g.process.hProcess, 0) == WAIT_OBJECT_0;
-    if (!exited && g.config.forceKill && g.job) {
-        TerminateJobObject(g.job, 1);
-        exited = WaitForSingleObject(g.process.hProcess, 3000) == WAIT_OBJECT_0;
-    }
-
-    g.shuttingDown = false;
-    if (!exited) {
-        ShowError(L"Could not stop sing-box. The process is still running.");
-        return false;
-    }
-
-    CloseProcessHandles();
-    AppendLog(L"\r\n========== sing-box stopped ==========\r\n");
-    return true;
+// 启动器是 GUI 程序，自己没有控制台，GenerateConsoleCtrlEvent 直接调用会失败
+// （原代码每次都白等满 timeout 才强杀）。必须先 AttachConsole 到子进程的控制台。
+bool SendCtrlBreak(DWORD pid) {
+    FreeConsole();
+    if (!AttachConsole(pid)) return false;
+    SetConsoleCtrlHandler(nullptr, TRUE);  // 自己忽略 Ctrl 事件
+    const BOOL ok = GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid);
+    Sleep(100);                            // 给事件投递留一点时间
+    FreeConsole();
+    SetConsoleCtrlHandler(nullptr, FALSE);
+    return ok != FALSE;
 }
 
+DWORD WINAPI StopWorker(LPVOID param) {
+    std::unique_ptr<StopRequest> req(static_cast<StopRequest*>(param));
+    auto exited = [&](DWORD ms) {
+        return WaitForSingleObject(req->process, ms) == WAIT_OBJECT_0;
+    };
+
+    bool done = exited(0);
+    if (!done) {
+        if (req->terminate) {
+            if (req->job) TerminateJobObject(req->job, 0);
+            else TerminateProcess(req->process, 0);
+            done = exited(3000);
+        } else {
+            SendCtrlBreak(req->pid);
+            done = exited(req->timeoutMs);
+        }
+    }
+    if (!done && req->forceKill) {
+        if (req->job) TerminateJobObject(req->job, 1);
+        else TerminateProcess(req->process, 1);
+        done = exited(3000);
+    }
+
+    HWND window = req->window;
+    CloseHandle(req->process);
+    if (req->job) CloseHandle(req->job);
+    PostMessageW(window, kStopDoneMessage, done ? 1 : 0, 0);
+    return 0;
+}
+
+void FinishExit() {
+    g.exitRequested = true;
+    RemoveTrayIcon();
+    DestroyWindow(g.window);
+}
+
+void BeginStop(bool exitAfter) {
+    if (exitAfter) g.exitAfterStop = true;
+    if (g.shuttingDown) return;
+    if (!g.running) {
+        if (g.exitAfterStop) FinishExit();
+        return;
+    }
+
+    auto request = std::make_unique<StopRequest>();
+    request->window = g.window;
+    request->pid = g.process.dwProcessId;
+    request->terminate = g.config.shutdownMethod == L"terminate";
+    request->timeoutMs = g.config.timeoutMs;
+    request->forceKill = g.config.forceKill;
+
+    // 给工作线程复制一份句柄，避免与 UI 线程关闭句柄产生竞争。
+    HANDLE self = GetCurrentProcess();
+    if (!DuplicateHandle(self, g.process.hProcess, self, &request->process,
+                         SYNCHRONIZE | PROCESS_TERMINATE, FALSE, 0)) {
+        ShowError(L"Could not stop sing-box (DuplicateHandle failed).");
+        g.exitAfterStop = false;
+        return;
+    }
+    if (g.job)
+        DuplicateHandle(self, g.job, self, &request->job, 0, FALSE,
+                        DUPLICATE_SAME_ACCESS);
+
+    g.shuttingDown = true;
+    UpdateUI();
+
+    HANDLE thread = CreateThread(nullptr, 0, StopWorker, request.get(), 0, nullptr);
+    if (!thread) {
+        g.shuttingDown = false;
+        CloseHandle(request->process);
+        if (request->job) CloseHandle(request->job);
+        g.exitAfterStop = false;
+        UpdateUI();
+        ShowError(L"Could not stop sing-box (CreateThread failed).");
+        return;
+    }
+    request.release();  // 由工作线程接管
+    CloseHandle(thread);
+}
+
+void OnStopDone(bool exited) {
+    g.shuttingDown = false;
+    if (!exited) {
+        g.exitAfterStop = false;
+        UpdateUI();
+        ShowError(L"Could not stop sing-box. The process is still running.");
+        return;
+    }
+
+    ReadLogFile();
+    CloseProcessHandles();
+    AppendLog(L"\r\n========== sing-box stopped ==========\r\n");
+    UpdateUI();
+    if (g.exitAfterStop) FinishExit();
+}
+
+void ExitApplication() {
+    if (g.running && g.config.stopOnExit) {
+        BeginStop(true);
+        return;
+    }
+    FinishExit();
+}
+
+// ---------------------------------------------------------------------------
+// 开关控件
+// ---------------------------------------------------------------------------
 void DrawRoundedRect(HDC dc, const RECT& r, COLORREF color) {
     HBRUSH brush = CreateSolidBrush(color);
     HPEN pen = CreatePen(PS_NULL, 0, color);
@@ -584,6 +792,9 @@ LRESULT CALLBACK ToggleProc(HWND hwnd, UINT message,
     }
     case WM_ERASEBKGND:
         return 1;
+    case WM_LBUTTONDOWN:
+        SetFocus(hwnd);
+        return 0;
     case WM_LBUTTONUP:
         if (!g.shuttingDown && g.config.enabled)
             SendMessageW(GetParent(hwnd), WM_COMMAND,
@@ -592,7 +803,8 @@ LRESULT CALLBACK ToggleProc(HWND hwnd, UINT message,
         return 0;
     case WM_KEYDOWN:
         if (wParam == VK_SPACE || wParam == VK_RETURN) {
-            SendMessageW(hwnd, WM_LBUTTONUP, 0, 0);
+            if (!(lParam & (1 << 30)))  // 忽略按键自动重复，防止连续开关
+                SendMessageW(hwnd, WM_LBUTTONUP, 0, 0);
             return 0;
         }
         break;
@@ -603,23 +815,91 @@ LRESULT CALLBACK ToggleProc(HWND hwnd, UINT message,
     return DefWindowProcW(hwnd, message, wParam, lParam);
 }
 
-void AddTrayIcon() {
-    if (g.trayAdded) return;
+// ---------------------------------------------------------------------------
+// 托盘
+// ---------------------------------------------------------------------------
+// 运行时生成圆形状态图标（绿=运行，灰=停止），不再使用通用应用图标。
+HICON CreateStatusIcon(COLORREF fill) {
+    const int size = std::max(16, GetSystemMetrics(SM_CXSMICON));
 
-    g.tray = {};
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = size;
+    bi.bmiHeader.biHeight = -size;  // top-down
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HDC screen = GetDC(nullptr);
+    HBITMAP color = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    ReleaseDC(nullptr, screen);
+    HBITMAP mask = CreateBitmap(size, size, 1, 1, nullptr);
+    if (!color || !mask || !bits) {
+        if (color) DeleteObject(color);
+        if (mask) DeleteObject(mask);
+        return nullptr;
+    }
+
+    auto* pixels = static_cast<std::uint32_t*>(bits);
+    const double center = (size - 1) / 2.0;
+    const double radius = size / 2.0 - 1.0;
+    for (int y = 0; y < size; ++y) {
+        for (int x = 0; x < size; ++x) {
+            const double d = std::hypot(x - center, y - center);
+            const double coverage = std::clamp(radius + 0.5 - d, 0.0, 1.0);
+            const std::uint32_t alpha = static_cast<std::uint32_t>(coverage * 255.0);
+            std::uint32_t r = GetRValue(fill), gr = GetGValue(fill), b = GetBValue(fill);
+            if (d < radius * 0.35) r = gr = b = 255;  // 中间的白点
+            pixels[y * size + x] = (alpha << 24) | (r << 16) | (gr << 8) | b;
+        }
+    }
+
+    ICONINFO info{};
+    info.fIcon = TRUE;
+    info.hbmColor = color;
+    info.hbmMask = mask;
+    HICON icon = CreateIconIndirect(&info);
+    DeleteObject(color);
+    DeleteObject(mask);
+    return icon;
+}
+
+HICON CurrentTrayIcon() {
+    HICON icon = g.running ? g.iconRunning : g.iconStopped;
+    return icon ? icon : LoadIconW(nullptr, IDI_APPLICATION);
+}
+
+const wchar_t* CurrentTrayTip() {
+    return g.shuttingDown ? L"sing-box - Stopping..." :
+           g.running ? L"sing-box - Running" : L"sing-box - Stopped";
+}
+
+void FillTrayData() {
     g.tray.cbSize = sizeof(g.tray);
     g.tray.hWnd = g.window;
     g.tray.uID = 1;
-    g.tray.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    // NOTIFYICON_VERSION_4 下必须带 NIF_SHOWTIP，否则不显示悬停提示。
+    g.tray.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     g.tray.uCallbackMessage = kTrayMessage;
-    g.tray.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-    wcscpy_s(g.tray.szTip, L"sing-box Launcher");
+    g.tray.hIcon = CurrentTrayIcon();
+    wcscpy_s(g.tray.szTip, CurrentTrayTip());
+}
 
-    if (Shell_NotifyIconW(NIM_ADD, &g.tray)) {
-        g.tray.uVersion = NOTIFYICON_VERSION_4;
-        Shell_NotifyIconW(NIM_SETVERSION, &g.tray);
-        g.trayAdded = true;
+void AddTrayIcon() {
+    if (g.trayAdded || !g.window) return;
+
+    g.tray = {};
+    FillTrayData();
+
+    if (!Shell_NotifyIconW(NIM_ADD, &g.tray)) {
+        // 图标可能已存在（残留），尝试直接修改；都失败才算失败，稍后由定时器重试。
+        if (!Shell_NotifyIconW(NIM_MODIFY, &g.tray)) return;
     }
+
+    g.tray.uVersion = NOTIFYICON_VERSION_4;
+    g.trayV4 = Shell_NotifyIconW(NIM_SETVERSION, &g.tray) != FALSE;
+    g.trayAdded = true;
 }
 
 void RemoveTrayIcon() {
@@ -629,10 +909,22 @@ void RemoveTrayIcon() {
 }
 
 void UpdateTrayIcon() {
-    if (!g.trayAdded) return;
-    wcscpy_s(g.tray.szTip,
-        g.running ? L"sing-box - Running" : L"sing-box - Stopped");
-    Shell_NotifyIconW(NIM_MODIFY, &g.tray);
+    if (!g.trayAdded) {
+        AddTrayIcon();
+        return;
+    }
+    FillTrayData();
+    if (!Shell_NotifyIconW(NIM_MODIFY, &g.tray)) {
+        // 图标已丢失（例如 Explorer 重启）：重新添加。
+        g.trayAdded = false;
+        AddTrayIcon();
+    }
+}
+
+void HideToTray() {
+    AddTrayIcon();
+    // 托盘图标不可用时绝不隐藏窗口，否则用户无法再打开它。
+    if (g.trayAdded) ShowWindow(g.window, SW_HIDE);
 }
 
 void UpdateUI() {
@@ -650,6 +942,7 @@ void UpdateUI() {
     }
     if (g.title) {
         SetWindowTextW(g.title,
+            g.shuttingDown ? L"sing-box is stopping" :
             g.running ? L"sing-box is running" : L"sing-box is stopped");
     }
     UpdateTrayIcon();
@@ -661,59 +954,77 @@ void LayoutControls(HWND hwnd) {
     const int width = rc.right;
     const int height = rc.bottom;
 
-    if (g.title) MoveWindow(g.title, 24, 18, width - 48, 28, TRUE);
-    if (g.status) MoveWindow(g.status, 24, 54, 180, 24, TRUE);
-    if (g.toggle) MoveWindow(g.toggle, width - 100, 28, 70, 42, TRUE);
+    HDWP dwp = BeginDeferWindowPos(6);
+    auto place = [&](HWND control, int x, int y, int w, int h) {
+        if (control && dwp)
+            dwp = DeferWindowPos(dwp, control, nullptr, x, y, w, h,
+                                 SWP_NOZORDER | SWP_NOACTIVATE);
+    };
 
     const int logTop = 112;
-    if (g.log) MoveWindow(g.log, 20, logTop,
-        std::max(100, width - 40), std::max(80, height - logTop - 58), TRUE);
-    if (g.clearButton) MoveWindow(g.clearButton, 20, height - 42, 100, 28, TRUE);
-    if (g.autoScrollButton) MoveWindow(
-        g.autoScrollButton, 132, height - 42, 130, 28, TRUE);
+    place(g.title, 24, 18, std::max(50, width - 140), 28);
+    place(g.status, 24, 54, 180, 24);
+    place(g.toggle, width - 100, 28, 70, 42);
+    place(g.log, 20, logTop,
+          std::max(100, width - 40), std::max(80, height - logTop - 58));
+    place(g.clearButton, 20, height - 42, 100, 28);
+    place(g.autoScrollButton, 132, height - 42, 130, 28);
+
+    if (dwp) EndDeferWindowPos(dwp);
 }
 
 void ShowFromTray() {
-    ShowWindow(g.window, SW_RESTORE);
+    if (!g.window) return;
+    ShowWindow(g.window, IsIconic(g.window) ? SW_RESTORE : SW_SHOW);
     SetForegroundWindow(g.window);
+    ReadLogFile();  // 隐藏期间暂停了日志刷新，这里补上
 }
 
 void ShowTrayMenu() {
+    if (g.menuOpen) return;  // 防止 WM_RBUTTONUP / WM_CONTEXTMENU 重复弹出
+
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
 
+    const UINT startFlag = (g.running || g.shuttingDown) ? MF_GRAYED : MF_STRING;
+    const UINT stopFlag = (g.running && !g.shuttingDown) ? MF_STRING : MF_GRAYED;
+
     AppendMenuW(menu, MF_STRING, kMenuShow, L"Open sing-box Launcher");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, g.running ? MF_GRAYED : MF_STRING,
-                kMenuStart, L"Start sing-box");
-    AppendMenuW(menu, g.running ? MF_STRING : MF_GRAYED,
-                kMenuStop, L"Stop sing-box");
+    AppendMenuW(menu, startFlag, kMenuStart, L"Start sing-box");
+    AppendMenuW(menu, stopFlag, kMenuStop, L"Stop sing-box");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kMenuExit, L"Exit");
+    SetMenuDefaultItem(menu, kMenuShow, FALSE);
 
     POINT point{};
     GetCursorPos(&point);
+    g.menuOpen = true;
     SetForegroundWindow(g.window);
     TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN,
                    point.x, point.y, 0, g.window, nullptr);
+    g.menuOpen = false;
     DestroyMenu(menu);
     PostMessageW(g.window, WM_NULL, 0, 0);
 }
 
-void ExitApplication() {
-    if (g.running && g.config.stopOnExit && !StopProcess())
-        return;
-
-    g.exitRequested = true;
-    RemoveTrayIcon();
-    DestroyWindow(g.window);
-}
-
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
                             WPARAM wParam, LPARAM lParam) {
+    // Explorer 重启后会广播 TaskbarCreated，必须重新添加托盘图标。
+    if (g.taskbarCreated && message == g.taskbarCreated) {
+        g.trayAdded = false;
+        AddTrayIcon();
+        return 0;
+    }
+
     switch (message) {
     case WM_CREATE: {
         g.window = hwnd;
+
+        // 以管理员运行（TUN 模式常见）时，UIPI 会拦截来自普通权限 Explorer 的
+        // TaskbarCreated，导致 Explorer 重启后托盘图标永久丢失。显式放行。
+        if (g.taskbarCreated)
+            ChangeWindowMessageFilterEx(hwnd, g.taskbarCreated, MSGFLT_ALLOW, nullptr);
 
         g.title = CreateWindowExW(0, L"STATIC", L"sing-box is stopped",
             WS_CHILD | WS_VISIBLE, 24, 18, 400, 28,
@@ -738,6 +1049,9 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
             132, 0, 130, 28, hwnd, reinterpret_cast<HMENU>(1004),
             nullptr, nullptr);
 
+        // EDIT 默认只容纳约 3 万字符，超出后 EM_REPLACESEL 静默失败，日志"停更"。
+        SendMessageW(g.log, EM_SETLIMITTEXT, 1000000, 0);
+
         HFONT guiFont = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
         HFONT monoFont = static_cast<HFONT>(GetStockObject(ANSI_FIXED_FONT));
         for (HWND control : {g.title, g.status, g.clearButton, g.autoScrollButton})
@@ -745,6 +1059,9 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
         SendMessageW(g.log, WM_SETFONT, reinterpret_cast<WPARAM>(monoFont), TRUE);
         SendMessageW(g.autoScrollButton, BM_SETCHECK,
                      g.autoScroll ? BST_CHECKED : BST_UNCHECKED, 0);
+
+        g.iconRunning = CreateStatusIcon(RGB(22, 163, 96));
+        g.iconStopped = CreateStatusIcon(RGB(145, 145, 145));
 
         LayoutControls(hwnd);
         OpenLogReader();
@@ -754,38 +1071,58 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
         return 0;
     }
     case WM_SIZE:
-        if (wParam == SIZE_MINIMIZED && g.config.minimizeToTray) {
-            AddTrayIcon();
-            ShowWindow(hwnd, SW_HIDE);
+        if (wParam == SIZE_MINIMIZED) {
+            // 不在 WM_SIZE 里直接隐藏（重入 + 最小化动画会出问题），投递后处理。
+            if (g.config.minimizeToTray)
+                PostMessageW(hwnd, kHideToTrayMessage, 0, 0);
             return 0;
         }
         LayoutControls(hwnd);
         return 0;
 
+    case kHideToTrayMessage:
+        if (IsIconic(hwnd)) HideToTray();
+        return 0;
+
+    case kStopDoneMessage:
+        OnStopDone(wParam != 0);
+        return 0;
+
     case WM_COMMAND:
         switch (LOWORD(wParam)) {
         case 1001:
-            if (!g.running) StartProcess();
-            else StopProcess();
-            UpdateUI();
+            if (g.shuttingDown) return 0;
+            if (!g.running) {
+                StartProcess();
+                UpdateUI();
+            } else {
+                BeginStop(false);
+            }
             return 0;
         case 1003:
             SetWindowTextW(g.log, L"");
+            g.logLength = 0;
             return 0;
         case 1004:
             g.autoScroll = SendMessageW(
                 g.autoScrollButton, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            if (g.autoScroll) {
+                SendMessageW(g.log, EM_SETSEL, static_cast<WPARAM>(g.logLength),
+                             static_cast<LPARAM>(g.logLength));
+                SendMessageW(g.log, EM_SCROLLCARET, 0, 0);
+            }
             return 0;
         case kMenuShow:
             ShowFromTray();
             return 0;
         case kMenuStart:
-            StartProcess();
-            UpdateUI();
+            if (!g.running && !g.shuttingDown) {
+                StartProcess();
+                UpdateUI();
+            }
             return 0;
         case kMenuStop:
-            StopProcess();
-            UpdateUI();
+            if (g.running) BeginStop(false);
             return 0;
         case kMenuExit:
             ExitApplication();
@@ -794,21 +1131,47 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
         break;
 
     case kTrayMessage: {
-        const UINT event = LOWORD(lParam);
-        if (event == WM_LBUTTONDBLCLK || event == NIN_SELECT)
+        // v4 回调：LOWORD(lParam) 为事件；若 SETVERSION 失败则 lParam 本身就是事件。
+        const UINT event = g.trayV4 ? LOWORD(lParam) : static_cast<UINT>(lParam);
+        switch (event) {
+        case NIN_SELECT:
+        case NIN_KEYSELECT:
+        case WM_LBUTTONDBLCLK:
             ShowFromTray();
-        else if (event == WM_RBUTTONUP || event == WM_CONTEXTMENU)
+            break;
+        case WM_CONTEXTMENU:
             ShowTrayMenu();
+            break;
+        case WM_RBUTTONUP:
+            // v4 同时会发 WM_CONTEXTMENU，只在非 v4 时处理，避免菜单弹两次。
+            if (!g.trayV4) ShowTrayMenu();
+            break;
+        }
         return 0;
     }
 
     case WM_TIMER:
         if (wParam == kTimerId) {
-            ReadLogFile();
-            if (g.running && !IsProcessAlive()) {
+            // 窗口隐藏在托盘时不刷新日志框，省 CPU；显示时再补。
+            if (IsWindowVisible(hwnd)) ReadLogFile();
+
+            if (g.running && !g.shuttingDown && !IsProcessAlive()) {
+                ReadLogFile();
+                DWORD code = 0;
+                GetExitCodeProcess(g.process.hProcess, &code);
                 CloseProcessHandles();
-                AppendLog(L"\r\n========== sing-box exited ==========\r\n");
+                AppendLog(L"\r\n========== sing-box exited (code " +
+                          std::to_wstring(code) + L") ==========\r\n");
                 UpdateUI();
+            }
+
+            // 托盘图标不在时（启动时 Explorer 未就绪等）定期重试。
+            if (!g.trayAdded) {
+                const ULONGLONG now = GetTickCount64();
+                if (now - g.trayRetryTick >= kTrayRetryMs) {
+                    g.trayRetryTick = now;
+                    AddTrayIcon();
+                }
             }
         }
         return 0;
@@ -816,8 +1179,11 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
     case WM_CLOSE:
         if (!g.exitRequested && g.config.minimizeToTray) {
             AddTrayIcon();
-            ShowWindow(hwnd, SW_HIDE);
-            return 0;
+            if (g.trayAdded) {
+                ShowWindow(hwnd, SW_HIDE);
+                return 0;
+            }
+            // 没有托盘图标就不能藏起来，直接按退出处理。
         }
         ExitApplication();
         return 0;
@@ -826,8 +1192,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
         return TRUE;
 
     case WM_ENDSESSION:
-        if (wParam && g.running && g.config.stopOnExit)
-            StopProcess();
+        // 系统即将关机/注销，没时间优雅停止，直接结束进程树。
+        if (wParam && g.running && g.config.stopOnExit && g.job)
+            TerminateJobObject(g.job, 0);
+        if (wParam) RemoveTrayIcon();
         return 0;
 
     case WM_DESTROY:
@@ -835,6 +1203,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
         RemoveTrayIcon();
         CloseLogReader();
         if (g.running) CloseProcessHandles();
+        if (g.iconRunning) { DestroyIcon(g.iconRunning); g.iconRunning = nullptr; }
+        if (g.iconStopped) { DestroyIcon(g.iconStopped); g.iconStopped = nullptr; }
         PostQuitMessage(0);
         return 0;
     }
@@ -852,6 +1222,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     }
 
     if (!LoadConfig()) return 1;
+
+    g.taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 
     WNDCLASSW toggleClass{};
     toggleClass.lpfnWndProc = ToggleProc;
