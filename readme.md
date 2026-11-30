@@ -48,6 +48,7 @@ cd sing-box-launcher
 
 ```powershell
 $root = "$env:USERPROFILE\scoop\apps\mingw-winlibs-llvm-ucrt\current\bin"
+$root = (Resolve-Path $root).Path.Replace('\', '/')
 
 cmake -S . -B build -G Ninja `
     -DCMAKE_BUILD_TYPE=Release `
