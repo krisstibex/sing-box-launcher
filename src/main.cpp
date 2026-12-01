@@ -51,7 +51,7 @@ struct Config {
     std::wstring workingDirectory = L".";
     bool showConsole = false;
 
-    std::wstring logFile = L"sing-box.log";  // 为空表示不记录日志
+    std::wstring logFile = L"sing-box.log";  // 为空表示不写日志文件
     bool autoScroll = true;
 
     bool minimizeToTray = true;
@@ -133,6 +133,8 @@ struct App {
     bool exitAfterStop = false;
     bool autoScroll = true;
 
+    HANDLE processOutputReader = INVALID_HANDLE_VALUE;
+    HANDLE logWriter = INVALID_HANDLE_VALUE;
     HANDLE logReader = INVALID_HANDLE_VALUE;
     std::uint64_t logOffset = 0;
     std::string utf8Carry;
@@ -262,7 +264,7 @@ constexpr char kDefaultConfig[] = R"JSON({
     "show_console": false,
 
     // File that receives the program's output and is shown in the launcher.
-    // Use "" to disable logging.
+    // Use "" to disable log-file output; the built-in viewer still shows process output.
     "log_file": "sing-box.log",
 
     // Keep the log view scrolled to the newest line.
@@ -439,9 +441,12 @@ void OpenLogReader() {
     g.logReader = CreateFileW(
         g.absoluteLogFile.c_str(), GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 
     if (g.logReader == INVALID_HANDLE_VALUE) {
+        const DWORD error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
+            return;
         AppendLog(L"[Launcher] Could not open log file for viewing.\r\n");
         return;
     }
@@ -461,6 +466,65 @@ void CloseLogReader() {
         CloseHandle(g.logReader);
         g.logReader = INVALID_HANDLE_VALUE;
     }
+}
+
+void AppendDecodedLogData(std::string data) {
+    if (!g.utf8Carry.empty()) {
+        std::string combined = std::move(g.utf8Carry);
+        g.utf8Carry.clear();
+        combined.append(data);
+        data = std::move(combined);
+    }
+
+    size_t usable = data.size();
+    if (usable > 0) {
+        size_t start = usable;
+        size_t back = 0;
+        while (start > 0 && back < 3 &&
+               (static_cast<unsigned char>(data[start - 1]) & 0xC0) == 0x80) {
+            --start;
+            ++back;
+        }
+        if (start > 0) {
+            const unsigned char lead =
+                static_cast<unsigned char>(data[start - 1]);
+            const size_t expected = lead < 0x80 ? 1 :
+                (lead & 0xE0) == 0xC0 ? 2 :
+                (lead & 0xF0) == 0xE0 ? 3 :
+                (lead & 0xF8) == 0xF0 ? 4 : 1;
+            const size_t have = usable - (start - 1);
+            if (expected > have) usable = start - 1;
+        }
+    }
+
+    if (usable < data.size())
+        g.utf8Carry.assign(data.data() + usable, data.size() - usable);
+    if (usable > 0)
+        AppendLog(NormalizeNewlines(Utf8ToWide(data.substr(0, usable))));
+}
+
+void WriteConfiguredLog(const char* data, DWORD size) {
+    if (g.logWriter == INVALID_HANDLE_VALUE) return;
+
+    DWORD writtenTotal = 0;
+    while (writtenTotal < size) {
+        DWORD written = 0;
+        if (!WriteFile(g.logWriter, data + writtenTotal, size - writtenTotal,
+                       &written, nullptr) || written == 0) {
+            const DWORD error = written == 0 ? ERROR_WRITE_FAULT : GetLastError();
+            CloseHandle(g.logWriter);
+            g.logWriter = INVALID_HANDLE_VALUE;
+            AppendLog(L"[Launcher] Could not write the configured log file. Error: " +
+                      std::to_wstring(error) + L"\r\n");
+            return;
+        }
+        writtenTotal += written;
+    }
+}
+
+void AppendProcessOutput(const char* data, DWORD size) {
+    WriteConfiguredLog(data, size);
+    AppendDecodedLogData(std::string(data, size));
 }
 
 void ReadLogFile() {
@@ -490,8 +554,7 @@ void ReadLogFile() {
     if (!SetFilePointerEx(g.logReader, position, nullptr, FILE_BEGIN)) return;
 
     static std::array<char, 65536> buffer;
-    std::string data = std::move(g.utf8Carry);
-    g.utf8Carry.clear();
+    std::string data;
 
     // 一次 tick 读到 EOF（原来每次只读 8KB，日志量大时会越拖越慢）。
     std::uint64_t remaining = fileSize - g.logOffset;
@@ -517,33 +580,69 @@ void ReadLogFile() {
         g.logNeedsAlign = false;
     }
 
-    // Keep a possible incomplete UTF-8 sequence at the end for the next read.
-    size_t usable = data.size();
-    if (usable > 0) {
-        size_t start = usable;
-        size_t back = 0;
-        while (start > 0 && back < 3 &&
-               (static_cast<unsigned char>(data[start - 1]) & 0xC0) == 0x80) {
-            --start;
-            ++back;
+    AppendDecodedLogData(std::move(data));
+}
+
+void ReadProcessOutput() {
+    if (g.processOutputReader == INVALID_HANDLE_VALUE) return;
+
+    static std::array<char, 65536> buffer;
+    std::uint64_t totalRead = 0;
+    auto readAndAppend = [&](DWORD toRead) {
+        DWORD bytesRead = 0;
+        if (!ReadFile(g.processOutputReader, buffer.data(), toRead,
+                      &bytesRead, nullptr)) {
+            if (bytesRead > 0) AppendProcessOutput(buffer.data(), bytesRead);
+            return bytesRead;
         }
-        if (start > 0) {
-            const unsigned char lead =
-                static_cast<unsigned char>(data[start - 1]);
-            size_t expected = lead < 0x80 ? 1 :
-                (lead & 0xE0) == 0xC0 ? 2 :
-                (lead & 0xF0) == 0xE0 ? 3 :
-                (lead & 0xF8) == 0xF0 ? 4 : 1;
-            const size_t have = usable - (start - 1);
-            if (expected > have) usable = start - 1;
+        if (bytesRead > 0) AppendProcessOutput(buffer.data(), bytesRead);
+        return bytesRead;
+    };
+
+    while (totalRead < kMaxCatchUpBytes) {
+        DWORD available = 0;
+        if (!PeekNamedPipe(g.processOutputReader, nullptr, 0, nullptr,
+                           &available, nullptr)) {
+            const DWORD error = GetLastError();
+            if (error == ERROR_BROKEN_PIPE) {
+                const DWORD bytesRead = readAndAppend(
+                    static_cast<DWORD>(buffer.size()));
+                if (bytesRead > 0) {
+                    totalRead += bytesRead;
+                    continue;
+                }
+                CloseHandle(g.processOutputReader);
+                g.processOutputReader = INVALID_HANDLE_VALUE;
+                return;
+            }
+
+            AppendLog(L"[Launcher] Could not read sing-box output. Error: " +
+                      std::to_wstring(error) + L"\r\n");
+            CloseHandle(g.processOutputReader);
+            g.processOutputReader = INVALID_HANDLE_VALUE;
+            return;
         }
+        if (available == 0) return;
+
+        const DWORD toRead = static_cast<DWORD>(
+            std::min<std::uint64_t>(
+                {available, buffer.size(), kMaxCatchUpBytes - totalRead}));
+        const DWORD bytesRead = readAndAppend(toRead);
+        if (bytesRead == 0) {
+            const DWORD error = GetLastError();
+            if (error == ERROR_BROKEN_PIPE) {
+                CloseHandle(g.processOutputReader);
+                g.processOutputReader = INVALID_HANDLE_VALUE;
+                return;
+            }
+            AppendLog(L"[Launcher] Could not read sing-box output. Error: " +
+                      std::to_wstring(error) + L"\r\n");
+            CloseHandle(g.processOutputReader);
+            g.processOutputReader = INVALID_HANDLE_VALUE;
+            return;
+        }
+        totalRead += bytesRead;
     }
-
-    if (usable < data.size())
-        g.utf8Carry.assign(data.data() + usable, data.size() - usable);
-
-    if (usable > 0)
-        AppendLog(NormalizeNewlines(Utf8ToWide(data.substr(0, usable))));
 }
 
 void ResetLogView() {
@@ -555,9 +654,7 @@ void ResetLogView() {
     g.logLastCR = false;
     g.logNeedsAlign = false;
 
-    // 每次启动都重新打开读取句柄。旧句柄在日志文件被删除/重建/目录刚创建时
-    // 会指向一个不再增长的旧文件（或根本没打开成功），表现为：日志文件正常，
-    // 但界面里只有启动器自己的消息。此时 StartProcess 已保证文件和目录存在。
+    // 重新打开配置的日志文件并将读取位置移到末尾，避免与下面的进程输出管道重复显示。
     CloseLogReader();
     OpenLogReader();
     if (g.logReader != INVALID_HANDLE_VALUE) {
@@ -574,6 +671,26 @@ bool IsProcessAlive() {
 }
 
 void CloseProcessHandles() {
+    if (g.processOutputReader != INVALID_HANDLE_VALUE) {
+        CloseHandle(g.processOutputReader);
+        g.processOutputReader = INVALID_HANDLE_VALUE;
+    }
+    if (g.logWriter != INVALID_HANDLE_VALUE) {
+        CloseHandle(g.logWriter);
+        g.logWriter = INVALID_HANDLE_VALUE;
+    }
+    if (!g.utf8Carry.empty()) {
+        std::string remainder = std::move(g.utf8Carry);
+        g.utf8Carry.clear();
+        AppendLog(NormalizeNewlines(Utf8ToWide(remainder)));
+    }
+    if (g.logReader != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER size{};
+        if (GetFileSizeEx(g.logReader, &size)) {
+            g.logOffset = static_cast<std::uint64_t>(size.QuadPart);
+            g.logNeedsAlign = false;
+        }
+    }
     if (g.process.hThread) {
         CloseHandle(g.process.hThread);
         g.process.hThread = nullptr;
@@ -612,6 +729,8 @@ bool StartProcess() {
     if (g.running || g.shuttingDown) return g.running;
 
     HANDLE logHandle = INVALID_HANDLE_VALUE;
+    HANDLE outputReader = INVALID_HANDLE_VALUE;
+    HANDLE outputWriter = INVALID_HANDLE_VALUE;
     HANDLE nullInput = INVALID_HANDLE_VALUE;
     PROCESS_INFORMATION pi{};
     HANDLE job = nullptr;
@@ -644,20 +763,23 @@ bool StartProcess() {
 
             if (logHandle == INVALID_HANDLE_VALUE)
                 throw std::runtime_error("Cannot open configured log file");
-
-            SetHandleInformation(logHandle, HANDLE_FLAG_INHERIT,
-                                 HANDLE_FLAG_INHERIT);
-
-            nullInput = CreateFileW(
-                L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-
-            if (nullInput == INVALID_HANDLE_VALUE)
-                throw std::runtime_error("Cannot open NUL input handle");
-
-            SetHandleInformation(nullInput, HANDLE_FLAG_INHERIT,
-                                 HANDLE_FLAG_INHERIT);
         }
+
+        SECURITY_ATTRIBUTES pipeSecurity{sizeof(pipeSecurity), nullptr, TRUE};
+        if (!CreatePipe(&outputReader, &outputWriter, &pipeSecurity,
+                        static_cast<DWORD>(kMaxCatchUpBytes)))
+            throw std::runtime_error("Cannot create sing-box output pipe");
+        if (!SetHandleInformation(outputReader, HANDLE_FLAG_INHERIT, 0))
+            throw std::runtime_error("Cannot configure sing-box output pipe");
+
+        nullInput = CreateFileW(
+            L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (nullInput == INVALID_HANDLE_VALUE)
+            throw std::runtime_error("Cannot open NUL input handle");
+        if (!SetHandleInformation(nullInput, HANDLE_FLAG_INHERIT,
+                                  HANDLE_FLAG_INHERIT))
+            throw std::runtime_error("Cannot configure NUL input handle");
 
         // 每次启动都清空终端视图，并让日志读取位置跳到文件末尾，
         // 这样界面上只显示本次运行的输出。必须在子进程恢复运行之前完成。
@@ -671,16 +793,12 @@ bool StartProcess() {
 
         STARTUPINFOW si{};
         si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
         // show_console 配置原先从未生效。
         si.wShowWindow = g.config.showConsole ? SW_SHOWNORMAL : SW_HIDE;
-
-        if (g.config.loggingEnabled) {
-            si.dwFlags |= STARTF_USESTDHANDLES;
-            si.hStdInput = nullInput;
-            si.hStdOutput = logHandle;
-            si.hStdError = logHandle;
-        }
+        si.hStdInput = nullInput;
+        si.hStdOutput = outputWriter;
+        si.hStdError = outputWriter;
 
         DWORD flags = CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED;
 
@@ -689,22 +807,26 @@ bool StartProcess() {
         const BOOL created = CreateProcessW(
             executable.c_str(), commandLine.data(),
             nullptr, nullptr,
-            g.config.loggingEnabled ? TRUE : FALSE,
+            TRUE,
             flags, nullptr, workingDirectory.c_str(), &si, &pi);
+        const DWORD createError = created ? ERROR_SUCCESS : GetLastError();
 
-        if (logHandle != INVALID_HANDLE_VALUE) {
-            CloseHandle(logHandle);
-            logHandle = INVALID_HANDLE_VALUE;
-        }
+        CloseHandle(outputWriter);
+        outputWriter = INVALID_HANDLE_VALUE;
         if (nullInput != INVALID_HANDLE_VALUE) {
             CloseHandle(nullInput);
             nullInput = INVALID_HANDLE_VALUE;
         }
 
         if (!created) {
-            const DWORD error = GetLastError();
+            CloseHandle(outputReader);
+            outputReader = INVALID_HANDLE_VALUE;
+            if (logHandle != INVALID_HANDLE_VALUE) {
+                CloseHandle(logHandle);
+                logHandle = INVALID_HANDLE_VALUE;
+            }
             ShowError(L"CreateProcess failed. Error: " +
-                      std::to_wstring(error));
+                      std::to_wstring(createError));
             return false;
         }
 
@@ -715,6 +837,12 @@ bool StartProcess() {
             WaitForSingleObject(pi.hProcess, 3000);
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
+            CloseHandle(outputReader);
+            outputReader = INVALID_HANDLE_VALUE;
+            if (logHandle != INVALID_HANDLE_VALUE) {
+                CloseHandle(logHandle);
+                logHandle = INVALID_HANDLE_VALUE;
+            }
             ShowError(L"CreateJobObject failed. Error: " +
                       std::to_wstring(error));
             return false;
@@ -727,6 +855,12 @@ bool StartProcess() {
             CloseHandle(job);
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
+            CloseHandle(outputReader);
+            outputReader = INVALID_HANDLE_VALUE;
+            if (logHandle != INVALID_HANDLE_VALUE) {
+                CloseHandle(logHandle);
+                logHandle = INVALID_HANDLE_VALUE;
+            }
             ShowError(L"AssignProcessToJobObject failed. Error: " +
                       std::to_wstring(error));
             return false;
@@ -734,6 +868,10 @@ bool StartProcess() {
 
         g.process = pi;
         g.job = job;
+        g.processOutputReader = outputReader;
+        outputReader = INVALID_HANDLE_VALUE;
+        g.logWriter = logHandle;
+        logHandle = INVALID_HANDLE_VALUE;
         g.running = true;
 
         if (ResumeThread(pi.hThread) == static_cast<DWORD>(-1)) {
@@ -750,6 +888,8 @@ bool StartProcess() {
         return true;
     } catch (const std::exception& error) {
         if (logHandle != INVALID_HANDLE_VALUE) CloseHandle(logHandle);
+        if (outputReader != INVALID_HANDLE_VALUE) CloseHandle(outputReader);
+        if (outputWriter != INVALID_HANDLE_VALUE) CloseHandle(outputWriter);
         if (nullInput != INVALID_HANDLE_VALUE) CloseHandle(nullInput);
         ShowError(Utf8ToWide(error.what()));
         return false;
@@ -871,7 +1011,7 @@ void OnStopDone(bool exited) {
         return;
     }
 
-    ReadLogFile();
+    ReadProcessOutput();
     CloseProcessHandles();
     AppendLog(L"\r\n========== sing-box stopped ==========\r\n");
     UpdateUI();
@@ -1727,7 +1867,8 @@ void ShowFromTray() {
     if (!g.window) return;
     ShowWindow(g.window, IsIconic(g.window) ? SW_RESTORE : SW_SHOW);
     SetForegroundWindow(g.window);
-    ReadLogFile();  // 隐藏期间暂停了日志刷新，这里补上
+    if (g.running) ReadProcessOutput();
+    else ReadLogFile();  // 隐藏期间暂停了日志刷新，这里补上
 }
 
 void ShowTrayMenu() {
@@ -1964,11 +2105,15 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
         if (wParam == kTimerId) {
             ApplyTheme(false);  // 轮询系统主题（读两个注册表值，开销可忽略）
 
-            // 窗口隐藏在托盘时不刷新日志框，省 CPU；显示时再补。
-            if (IsWindowVisible(hwnd)) ReadLogFile();
+            if (g.running) {
+                // 即使窗口隐藏也要持续读取管道，避免子进程因管道写满而阻塞。
+                ReadProcessOutput();
+            } else if (IsWindowVisible(hwnd)) {
+                ReadLogFile();
+            }
 
             if (g.running && !g.shuttingDown && !IsProcessAlive()) {
-                ReadLogFile();
+                ReadProcessOutput();
                 DWORD code = 0;
                 GetExitCodeProcess(g.process.hProcess, &code);
                 CloseProcessHandles();
