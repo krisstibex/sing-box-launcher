@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -19,9 +20,14 @@
 using json = nlohmann::json;
 namespace fs = std::filesystem;
 
+#ifndef WM_DPICHANGED
+#define WM_DPICHANGED 0x02E0
+#endif
+
 namespace {
 constexpr wchar_t kWindowClass[] = L"sing-box.Launcher.Window";
-constexpr wchar_t kToggleClass[] = L"sing-box.Launcher.Toggle";
+constexpr wchar_t kToggleClass[] = L"sing-box.Launcher.Toggle";  // 开关控件
+constexpr wchar_t kButtonClass[] = L"sing-box.Launcher.Button";  // 按钮控件
 constexpr UINT kTrayMessage = WM_APP + 1;
 constexpr UINT kStopDoneMessage = WM_APP + 2;
 constexpr UINT kHideToTrayMessage = WM_APP + 3;
@@ -55,6 +61,26 @@ struct Config {
     bool loggingEnabled = true;              // 由 logFile 是否为空推导
 };
 
+// 配色。浅色/深色各一套，窗口、控件、日志框都从这里取色。
+struct Theme {
+    COLORREF bg, panel, panelBorder, text, subtext;
+    COLORREF running, warning, trackOff, knob;
+    COLORREF buttonFill, buttonHover, buttonPressed, buttonBorder;
+    COLORREF logText;
+};
+
+const Theme kLightTheme{
+    RGB(243, 244, 246), RGB(255, 255, 255), RGB(221, 224, 230), RGB(24, 26, 31), RGB(107, 114, 128),
+    RGB(34, 177, 105), RGB(217, 119, 6), RGB(196, 200, 208), RGB(255, 255, 255),
+    RGB(255, 255, 255), RGB(240, 241, 244), RGB(228, 230, 235), RGB(214, 218, 225),
+    RGB(31, 35, 41)};
+
+const Theme kDarkTheme{
+    RGB(30, 31, 35), RGB(22, 23, 26), RGB(52, 54, 61), RGB(235, 236, 240), RGB(152, 157, 168),
+    RGB(46, 194, 122), RGB(245, 166, 35), RGB(74, 77, 86), RGB(255, 255, 255),
+    RGB(44, 46, 52), RGB(56, 59, 66), RGB(40, 42, 47), RGB(66, 69, 77),
+    RGB(214, 217, 224)};
+
 struct App {
     HWND window = nullptr;
     HWND title = nullptr;
@@ -62,7 +88,8 @@ struct App {
     HWND toggle = nullptr;
     HWND log = nullptr;
     HWND clearButton = nullptr;
-    HWND autoScrollButton = nullptr;
+    HWND autoScrollSwitch = nullptr;
+    HWND autoScrollLabel = nullptr;
 
     Config config;
     std::wstring startupNotice;  // 启动时需要显示在日志框里的提示
@@ -77,6 +104,23 @@ struct App {
     HICON iconStopped = nullptr;
     UINT taskbarCreated = 0;
     UINT activateMessage = 0;  // 第二个实例用它唤起已运行的实例
+
+    HINSTANCE instance = nullptr;
+    int dpi = 96;
+
+    // 主题与字体
+    bool themeReady = false;
+    bool dark = false;
+    bool taskbarDark = true;
+    const Theme* theme = &kLightTheme;
+    HBRUSH bgBrush = nullptr;
+    HBRUSH panelBrush = nullptr;
+    RECT panelRect{};
+    HFONT fontTitle = nullptr;
+    HFONT fontBody = nullptr;
+    HFONT fontLog = nullptr;
+    std::wstring uiFamily = L"Segoe UI";
+    std::wstring monoFamily = L"Consolas";
     ULONGLONG trayRetryTick = 0;
     bool trayAdded = false;
     bool trayV4 = false;
@@ -98,6 +142,8 @@ struct App {
 };
 
 App g;
+
+int S(int value) { return MulDiv(value, g.dpi, 96); }  // DIP -> 像素
 
 void UpdateUI();
 void UpdateTrayIcon();
@@ -843,156 +889,562 @@ void ExitApplication() {
 // ---------------------------------------------------------------------------
 // 开关控件
 // ---------------------------------------------------------------------------
-void DrawRoundedRect(HDC dc, const RECT& r, COLORREF color) {
-    HBRUSH brush = CreateSolidBrush(color);
-    HPEN pen = CreatePen(PS_NULL, 0, color);
-    HGDIOBJ oldBrush = SelectObject(dc, brush);
-    HGDIOBJ oldPen = SelectObject(dc, pen);
-    const int diameter = r.bottom - r.top;
-    RoundRect(dc, r.left, r.top, r.right, r.bottom, diameter, diameter);
-    SelectObject(dc, oldBrush);
-    SelectObject(dc, oldPen);
-    DeleteObject(brush);
-    DeleteObject(pen);
+// ---------------------------------------------------------------------------
+// 绘制辅助：基于有符号距离场（SDF）的抗锯齿形状。开关、按钮、面板、托盘图标共用。
+// ---------------------------------------------------------------------------
+struct Rgb { double r, g, b; };
+
+Rgb ToRgb(COLORREF c) {
+    return {double(GetRValue(c)), double(GetGValue(c)), double(GetBValue(c))};
 }
 
-LRESULT CALLBACK ToggleProc(HWND hwnd, UINT message,
-                            WPARAM wParam, LPARAM lParam) {
+Rgb Mix(const Rgb& a, const Rgb& b, double t) {
+    return {a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t};
+}
+
+std::uint32_t Pack(const Rgb& c) {
+    auto q = [](double v) {
+        return static_cast<std::uint32_t>(std::clamp(v + 0.5, 0.0, 255.0));
+    };
+    return (q(c.r) << 16) | (q(c.g) << 8) | q(c.b);
+}
+
+double Coverage(double distance) { return std::clamp(0.5 - distance, 0.0, 1.0); }
+
+double SdRoundRect(double px, double py, double cx, double cy,
+                   double hw, double hh, double radius) {
+    const double qx = std::abs(px - cx) - (hw - radius);
+    const double qy = std::abs(py - cy) - (hh - radius);
+    const double ox = std::max(qx, 0.0);
+    const double oy = std::max(qy, 0.0);
+    return std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.0) - radius;
+}
+
+struct Canvas {
+    HBITMAP bitmap = nullptr;
+    std::uint32_t* pixels = nullptr;
+    int width = 0;
+    int height = 0;
+
+    Canvas(HDC like, int w, int h) : width(w), height(h) {
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = w;
+        bi.bmiHeader.biHeight = -h;  // top-down
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        bitmap = CreateDIBSection(like, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        pixels = static_cast<std::uint32_t*>(bits);
+    }
+    ~Canvas() { if (bitmap) DeleteObject(bitmap); }
+    Canvas(const Canvas&) = delete;
+    Canvas& operator=(const Canvas&) = delete;
+
+    bool ok() const { return bitmap && pixels; }
+
+    void blit(HDC dc, int x, int y) const {
+        HDC memory = CreateCompatibleDC(dc);
+        HGDIOBJ old = SelectObject(memory, bitmap);
+        BitBlt(dc, x, y, width, height, memory, 0, 0, SRCCOPY);
+        SelectObject(memory, old);
+        DeleteDC(memory);
+    }
+};
+
+// 抗锯齿圆角矩形（带 1px 边框）。bg 是矩形外面的底色，用来做边缘混合。
+void DrawRoundRectAA(HDC dc, const RECT& r, double radius,
+                     COLORREF fill, COLORREF border, COLORREF bg) {
+    const int w = r.right - r.left;
+    const int h = r.bottom - r.top;
+    if (w <= 0 || h <= 0) return;
+    Canvas canvas(dc, w, h);
+    if (!canvas.ok()) return;
+
+    const Rgb cBg = ToRgb(bg), cFill = ToRgb(fill), cBorder = ToRgb(border);
+    const double hw = w / 2.0, hh = h / 2.0;
+    radius = std::min(radius, std::min(hw, hh));
+
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const double d = SdRoundRect(x + 0.5, y + 0.5, hw, hh, hw, hh, radius);
+            Rgb c = Mix(cBg, cBorder, Coverage(d));
+            c = Mix(c, cFill, Coverage(d + 1.0));
+            canvas.pixels[y * w + x] = Pack(c);
+        }
+    }
+    canvas.blit(dc, r.left, r.top);
+}
+
+// 开关：药丸形轨道 + 带柔和阴影的圆形旋钮。pos 为 0..1 的动画进度。
+void DrawSwitchAA(HDC dc, int w, int h, double pos,
+                  bool hover, bool pressed, bool focus, bool disabled) {
+    if (w <= 0 || h <= 0) return;
+    Canvas canvas(dc, w, h);
+    if (!canvas.ok()) return;
+
+    const Theme& t = *g.theme;
+    const Rgb bg = ToRgb(t.bg), off = ToRgb(t.trackOff), on = ToRgb(t.running);
+    const Rgb knobColor = ToRgb(t.knob);
+    const Rgb white{255, 255, 255}, black{0, 0, 0};
+
+    const double pad = std::max(3.0, h * 0.10);
+    const double trackH = h - 2 * pad;
+    const double trackW = w - 2 * pad;
+    const double cx = w / 2.0, cy = h / 2.0;
+    const double kr = trackH / 2.0 - trackH * 0.14 + (pressed ? trackH * 0.05 : 0.0);
+    const double kx = pad + trackH / 2.0 + pos * (trackW - trackH);
+
+    Rgb track = Mix(off, on, pos);
+    if (hover && !disabled) track = Mix(track, white, 0.10);
+
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const double px = x + 0.5, py = y + 0.5;
+            const double dTrack = SdRoundRect(px, py, cx, cy,
+                                              trackW / 2.0, trackH / 2.0, trackH / 2.0);
+            const double trackCov = Coverage(dTrack);
+
+            Rgb c = bg;
+            if (focus)  // 键盘焦点环
+                c = Mix(c, on, Coverage(std::abs(dTrack - 2.0) - 0.75));
+            c = Mix(c, track, trackCov);
+
+            if (trackCov > 0.0) {  // 旋钮的柔和阴影，只落在轨道内
+                const double dShadow =
+                    std::hypot(px - kx, py - (cy + trackH * 0.06)) - kr;
+                const double s = std::clamp(1.0 - dShadow / (trackH * 0.16), 0.0, 1.0);
+                c = Mix(c, black, s * s * 0.28 * trackCov);
+            }
+
+            const double dKnob = std::hypot(px - kx, py - cy) - kr;
+            c = Mix(c, knobColor, Coverage(dKnob));
+
+            if (disabled) c = Mix(c, bg, 0.5);
+            canvas.pixels[y * w + x] = Pack(c);
+        }
+    }
+    canvas.blit(dc, 0, 0);
+}
+
+// ---------------------------------------------------------------------------
+// 自绘控件：开关（Switch）与按钮（Button）
+// ---------------------------------------------------------------------------
+struct CtrlState {
+    bool hover = false;
+    bool pressed = false;
+    bool focus = false;   // 仅键盘操作时显示焦点环
+    bool init = false;
+    double pos = 0.0;     // 开关动画进度
+};
+
+CtrlState* StateOf(HWND hwnd) {
+    return reinterpret_cast<CtrlState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+}
+
+bool SwitchTarget(HWND hwnd) {
+    return GetDlgCtrlID(hwnd) == 1001 ? g.running : g.autoScroll;
+}
+
+void NotifyParentClick(HWND hwnd) {
+    SendMessageW(GetParent(hwnd), WM_COMMAND,
+                 MAKEWPARAM(GetDlgCtrlID(hwnd), BN_CLICKED),
+                 reinterpret_cast<LPARAM>(hwnd));
+}
+
+LRESULT CALLBACK SwitchProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    CtrlState* st = StateOf(hwnd);
     switch (message) {
+    case WM_NCCREATE:
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA,
+                          reinterpret_cast<LONG_PTR>(new CtrlState()));
+        return DefWindowProcW(hwnd, message, wParam, lParam);
+    case WM_NCDESTROY:
+        delete st;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        break;
+    case WM_ERASEBKGND:
+        return 1;
     case WM_PAINT: {
         PAINTSTRUCT ps{};
         HDC dc = BeginPaint(hwnd, &ps);
-        RECT client{};
-        GetClientRect(hwnd, &client);
-
-        HDC memory = CreateCompatibleDC(dc);
-        HBITMAP bitmap = CreateCompatibleBitmap(
-            dc, client.right - client.left, client.bottom - client.top);
-        HGDIOBJ oldBitmap = SelectObject(memory, bitmap);
-
-        FillRect(memory, &client, GetSysColorBrush(COLOR_BTNFACE));
-
-        constexpr int width = 54;
-        constexpr int height = 30;
-        const int x = (client.right - width) / 2;
-        const int y = (client.bottom - height) / 2;
-        RECT track{x, y, x + width, y + height};
-
-        DrawRoundedRect(memory, track,
-            g.running ? RGB(22, 163, 96) : RGB(145, 145, 145));
-
-        constexpr int knob = 22;
-        const int knobX = g.running ? x + width - knob - 4 : x + 4;
-        const int knobY = y + 4;
-
-        HBRUSH white = CreateSolidBrush(RGB(255, 255, 255));
-        HGDIOBJ oldBrush = SelectObject(memory, white);
-        HGDIOBJ oldPen = SelectObject(memory, GetStockObject(NULL_PEN));
-        Ellipse(memory, knobX, knobY, knobX + knob, knobY + knob);
-        SelectObject(memory, oldPen);
-        SelectObject(memory, oldBrush);
-        DeleteObject(white);
-
-        BitBlt(dc, 0, 0, client.right, client.bottom,
-               memory, 0, 0, SRCCOPY);
-        SelectObject(memory, oldBitmap);
-        DeleteObject(bitmap);
-        DeleteDC(memory);
+        if (st && g.theme) {
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            const double target = SwitchTarget(hwnd) ? 1.0 : 0.0;
+            if (!st->init) {
+                st->pos = target;
+                st->init = true;
+            }
+            DrawSwitchAA(dc, rc.right, rc.bottom, st->pos, st->hover,
+                         st->pressed, st->focus, !IsWindowEnabled(hwnd));
+            EndPaint(hwnd, &ps);
+            if (std::abs(st->pos - target) > 0.001) SetTimer(hwnd, 1, 15, nullptr);
+            return 0;
+        }
         EndPaint(hwnd, &ps);
         return 0;
     }
-    case WM_ERASEBKGND:
-        return 1;
+    case WM_TIMER:
+        if (wParam == 1 && st) {
+            const double target = SwitchTarget(hwnd) ? 1.0 : 0.0;
+            const double diff = target - st->pos;
+            if (std::abs(diff) < 0.02) {
+                st->pos = target;
+                KillTimer(hwnd, 1);
+            } else {
+                st->pos += diff * 0.35;  // 指数缓动
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    case WM_MOUSEMOVE:
+        if (st && !st->hover) {
+            st->hover = true;
+            TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&tme);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    case WM_MOUSELEAVE:
+        if (st) st->hover = false;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
     case WM_LBUTTONDOWN:
-        // 只有在开关上按下，才允许随后的松开触发切换。
-        // 否则从托盘点开窗口时，落在开关上的"松开"会被误当成点击而启动 sing-box。
-        if (!g.shuttingDown) {
-            g.togglePressed = true;
+        if (st && IsWindowEnabled(hwnd)) {
+            st->pressed = true;
+            st->focus = false;
             SetCapture(hwnd);
+            InvalidateRect(hwnd, nullptr, FALSE);
         }
         SetFocus(hwnd);
         return 0;
     case WM_LBUTTONUP: {
-        const bool wasPressed = g.togglePressed;
-        g.togglePressed = false;
+        // 只有"在开关上按下，并在开关范围内松开"才算一次点击。
+        // 否则从托盘点开窗口时，落在开关上的松开会被误当成点击而启动 sing-box。
+        const bool wasPressed = st && st->pressed;
+        if (st) st->pressed = false;
         if (GetCapture() == hwnd) ReleaseCapture();
+        InvalidateRect(hwnd, nullptr, FALSE);
 
         RECT client{};
         GetClientRect(hwnd, &client);
         const POINT point{static_cast<short>(LOWORD(lParam)),
                           static_cast<short>(HIWORD(lParam))};
-        if (wasPressed && PtInRect(&client, point) &&
-            !g.shuttingDown)
-            SendMessageW(GetParent(hwnd), WM_COMMAND,
-                         MAKEWPARAM(1001, BN_CLICKED),
-                         reinterpret_cast<LPARAM>(hwnd));
+        if (wasPressed && PtInRect(&client, point) && IsWindowEnabled(hwnd))
+            NotifyParentClick(hwnd);
         return 0;
     }
     case WM_CAPTURECHANGED:
-        g.togglePressed = false;
+        if (st) st->pressed = false;
+        InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case WM_KEYDOWN:
         if (wParam == VK_SPACE) {
-            if (!(lParam & (1 << 30)) && !g.shuttingDown)
-                SendMessageW(GetParent(hwnd), WM_COMMAND,
-                             MAKEWPARAM(1001, BN_CLICKED),
-                             reinterpret_cast<LPARAM>(hwnd));
+            if (st) {
+                st->focus = true;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            if (!(lParam & (1 << 30)) && IsWindowEnabled(hwnd))  // 忽略按键自动重复
+                NotifyParentClick(hwnd);
             return 0;
         }
         break;
+    case WM_KILLFOCUS:
+        if (st) st->focus = false;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
     case WM_ENABLE:
-        InvalidateRect(hwnd, nullptr, TRUE);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+LRESULT CALLBACK ButtonProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    CtrlState* st = StateOf(hwnd);
+    switch (message) {
+    case WM_NCCREATE:
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA,
+                          reinterpret_cast<LONG_PTR>(new CtrlState()));
+        return DefWindowProcW(hwnd, message, wParam, lParam);
+    case WM_NCDESTROY:
+        delete st;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        break;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(hwnd, &ps);
+        if (st && g.theme) {
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            const Theme& t = *g.theme;
+
+            HDC memory = CreateCompatibleDC(dc);
+            HBITMAP bitmap = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+            HGDIOBJ oldBitmap = SelectObject(memory, bitmap);
+
+            const COLORREF fill = st->pressed ? t.buttonPressed
+                : st->hover ? t.buttonHover : t.buttonFill;
+            DrawRoundRectAA(memory, rc, S(8), fill, t.buttonBorder, t.bg);
+
+            wchar_t text[64] = {};
+            GetWindowTextW(hwnd, text, 64);
+            HGDIOBJ oldFont = SelectObject(memory, g.fontBody);
+            SetBkMode(memory, TRANSPARENT);
+            SetTextColor(memory, t.text);
+            DrawTextW(memory, text, -1, &rc,
+                      DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(memory, oldFont);
+
+            BitBlt(dc, 0, 0, rc.right, rc.bottom, memory, 0, 0, SRCCOPY);
+            SelectObject(memory, oldBitmap);
+            DeleteObject(bitmap);
+            DeleteDC(memory);
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_MOUSEMOVE:
+        if (st && !st->hover) {
+            st->hover = true;
+            TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&tme);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    case WM_MOUSELEAVE:
+        if (st) st->hover = false;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case WM_LBUTTONDOWN:
+        if (st) {
+            st->pressed = true;
+            SetCapture(hwnd);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    case WM_LBUTTONUP: {
+        const bool wasPressed = st && st->pressed;
+        if (st) st->pressed = false;
+        if (GetCapture() == hwnd) ReleaseCapture();
+        InvalidateRect(hwnd, nullptr, FALSE);
+
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        const POINT point{static_cast<short>(LOWORD(lParam)),
+                          static_cast<short>(HIWORD(lParam))};
+        if (wasPressed && PtInRect(&client, point)) NotifyParentClick(hwnd);
+        return 0;
+    }
+    case WM_CAPTURECHANGED:
+        if (st) st->pressed = false;
+        InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
     return DefWindowProcW(hwnd, message, wParam, lParam);
 }
 
 // ---------------------------------------------------------------------------
+// DPI 与嵌入字体
+// ---------------------------------------------------------------------------
+int QueryDpi(HWND hwnd) {
+    using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+    static const auto fn = reinterpret_cast<GetDpiForWindowFn>(
+        reinterpret_cast<void*>(
+            GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow")));
+    if (fn && hwnd) {
+        const UINT value = fn(hwnd);
+        if (value) return static_cast<int>(value);
+    }
+    HDC dc = GetDC(nullptr);
+    const int value = dc ? GetDeviceCaps(dc, LOGPIXELSX) : 96;
+    if (dc) ReleaseDC(nullptr, dc);
+    return value > 0 ? value : 96;
+}
+
+struct FontMeta {
+    std::wstring family;  // 对应 GDI 使用的字体族名（name 表 nameID 1）
+    std::wstring style;   // nameID 2，例如 Regular / Bold
+    bool fixedPitch = false;
+};
+
+std::uint16_t Be16(const unsigned char* p) {
+    return static_cast<std::uint16_t>((p[0] << 8) | p[1]);
+}
+
+std::uint32_t Be32(const unsigned char* p) {
+    return (static_cast<std::uint32_t>(p[0]) << 24) |
+           (static_cast<std::uint32_t>(p[1]) << 16) |
+           (static_cast<std::uint32_t>(p[2]) << 8) | p[3];
+}
+
+// 直接解析 TTF/OTF/TTC 的 name 与 post 表，得到字体族名和是否等宽，
+// 这样放进 resources/ 的字体不需要在代码或配置里写死名字。
+bool ParseFontMeta(const unsigned char* data, size_t size, FontMeta& meta) {
+    if (size < 12) return false;
+    size_t base = 0;
+    if (std::memcmp(data, "ttcf", 4) == 0) {
+        if (size < 16) return false;
+        base = Be32(data + 12);
+    }
+    if (base + 12 > size) return false;
+
+    const unsigned char* directory = data + base;
+    const unsigned numTables = Be16(directory + 4);
+    const unsigned char* nameTable = nullptr;
+    size_t nameLength = 0;
+    const unsigned char* postTable = nullptr;
+    size_t postLength = 0;
+
+    for (unsigned i = 0; i < numTables; ++i) {
+        const size_t recordOffset = base + 12 + 16 * static_cast<size_t>(i);
+        if (recordOffset + 16 > size) break;
+        const unsigned char* record = data + recordOffset;
+        const size_t offset = Be32(record + 8);
+        const size_t length = Be32(record + 12);
+        if (offset > size || length > size - offset) continue;
+        if (std::memcmp(record, "name", 4) == 0) {
+            nameTable = data + offset;
+            nameLength = length;
+        } else if (std::memcmp(record, "post", 4) == 0) {
+            postTable = data + offset;
+            postLength = length;
+        }
+    }
+
+    if (postTable && postLength >= 16) meta.fixedPitch = Be32(postTable + 12) != 0;
+    if (!nameTable || nameLength < 6) return false;
+
+    const unsigned count = Be16(nameTable + 2);
+    const size_t stringOffset = Be16(nameTable + 4);
+
+    auto readName = [&](unsigned wantedId) -> std::wstring {
+        std::wstring best;
+        int bestScore = -1;
+        for (unsigned i = 0; i < count; ++i) {
+            const size_t recordOffset = 6 + 12 * static_cast<size_t>(i);
+            if (recordOffset + 12 > nameLength) break;
+            const unsigned char* record = nameTable + recordOffset;
+            const unsigned platform = Be16(record);
+            const unsigned encoding = Be16(record + 2);
+            const unsigned language = Be16(record + 4);
+            const unsigned id = Be16(record + 6);
+            const size_t length = Be16(record + 8);
+            const size_t offset = Be16(record + 10);
+            if (id != wantedId) continue;
+            if (stringOffset + offset + length > nameLength) continue;
+            const unsigned char* text = nameTable + stringOffset + offset;
+
+            std::wstring value;
+            int score = 0;
+            if ((platform == 3 && (encoding == 1 || encoding == 10)) || platform == 0) {
+                score = platform == 3 ? (language == 0x409 ? 3 : 2) : 1;
+                for (size_t k = 0; k + 1 < length; k += 2)
+                    value.push_back(static_cast<wchar_t>(Be16(text + k)));
+            } else if (platform == 1 && encoding == 0) {
+                for (size_t k = 0; k < length; ++k)
+                    value.push_back(static_cast<wchar_t>(text[k]));
+            } else {
+                continue;
+            }
+            if (!value.empty() && score > bestScore) {
+                best = std::move(value);
+                bestScore = score;
+            }
+        }
+        return best;
+    };
+
+    meta.family = readName(1);
+    if (meta.family.empty()) meta.family = readName(16);
+    meta.style = readName(2);
+    return !meta.family.empty();
+}
+
+BOOL CALLBACK EnumFontResource(HMODULE module, LPCWSTR type, LPWSTR name,
+                               LONG_PTR param) {
+    HRSRC resource = FindResourceW(module, name, type);
+    if (!resource) return TRUE;
+    HGLOBAL loaded = LoadResource(module, resource);
+    const void* data = loaded ? LockResource(loaded) : nullptr;
+    const DWORD size = SizeofResource(module, resource);
+    if (!data || size == 0) return TRUE;
+
+    // 以"私有字体"方式装入本进程，不会安装到系统，进程退出即消失。
+    DWORD installed = 0;
+    HANDLE handle = AddFontMemResourceEx(const_cast<void*>(data), size, nullptr, &installed);
+    if (!handle || installed == 0) return TRUE;
+
+    FontMeta meta;
+    if (ParseFontMeta(static_cast<const unsigned char*>(data), size, meta))
+        reinterpret_cast<std::vector<FontMeta>*>(param)->push_back(std::move(meta));
+    return TRUE;
+}
+
+void LoadEmbeddedFonts(HINSTANCE instance) {
+    std::vector<FontMeta> fonts;
+    EnumResourceNamesW(instance, L"LAUNCHERFONT", EnumFontResource,
+                       reinterpret_cast<LONG_PTR>(&fonts));
+    if (fonts.empty()) return;
+
+    // 优先选 Regular 样式；同为 Regular 时选族名最短的（"Inter" 优于 "Inter Black"）。
+    auto better = [](const FontMeta& a, const FontMeta& b) {
+        const bool ra = _wcsicmp(a.style.c_str(), L"Regular") == 0;
+        const bool rb = _wcsicmp(b.style.c_str(), L"Regular") == 0;
+        if (ra != rb) return ra;
+        return a.family.size() < b.family.size();
+    };
+
+    const FontMeta* ui = nullptr;    // 界面字体：非等宽
+    const FontMeta* mono = nullptr;  // 日志字体：等宽
+    for (const auto& font : fonts) {
+        const FontMeta*& slot = font.fixedPitch ? mono : ui;
+        if (!slot || better(font, *slot)) slot = &font;
+    }
+    if (!ui) ui = mono;  // 只有等宽字体时，界面也用它
+
+    if (ui) g.uiFamily = ui->family;
+    if (mono) g.monoFamily = mono->family;
+}
+
+// ---------------------------------------------------------------------------
 // 托盘
 // ---------------------------------------------------------------------------
-// 运行时生成圆形状态图标（绿=运行，灰=停止），不再使用通用应用图标。
-HICON CreateStatusIcon(COLORREF fill) {
+// 运行时生成的圆形状态图标：fill 为圆盘颜色，center 为中心点颜色（边缘抗锯齿）。
+HICON CreateStatusIcon(COLORREF fill, COLORREF center) {
     const int size = std::max(16, GetSystemMetrics(SM_CXSMICON));
 
-    BITMAPINFO bi{};
-    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bi.bmiHeader.biWidth = size;
-    bi.bmiHeader.biHeight = -size;  // top-down
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    bi.bmiHeader.biCompression = BI_RGB;
-
-    void* bits = nullptr;
     HDC screen = GetDC(nullptr);
-    HBITMAP color = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    Canvas canvas(screen, size, size);
     ReleaseDC(nullptr, screen);
     HBITMAP mask = CreateBitmap(size, size, 1, 1, nullptr);
-    if (!color || !mask || !bits) {
-        if (color) DeleteObject(color);
+    if (!canvas.ok() || !mask) {
         if (mask) DeleteObject(mask);
         return nullptr;
     }
 
-    auto* pixels = static_cast<std::uint32_t*>(bits);
-    const double center = (size - 1) / 2.0;
+    const Rgb cFill = ToRgb(fill), cCenter = ToRgb(center);
+    const double middle = (size - 1) / 2.0;
     const double radius = size / 2.0 - 1.0;
     for (int y = 0; y < size; ++y) {
         for (int x = 0; x < size; ++x) {
-            const double d = std::hypot(x - center, y - center);
-            const double coverage = std::clamp(radius + 0.5 - d, 0.0, 1.0);
-            const std::uint32_t alpha = static_cast<std::uint32_t>(coverage * 255.0);
-            std::uint32_t r = GetRValue(fill), gr = GetGValue(fill), b = GetBValue(fill);
-            if (d < radius * 0.35) r = gr = b = 255;  // 中间的白点
-            pixels[y * size + x] = (alpha << 24) | (r << 16) | (gr << 8) | b;
+            const double d = std::hypot(x - middle, y - middle);
+            const double alpha = Coverage(d - radius);
+            const Rgb c = Mix(cFill, cCenter, Coverage(d - radius * 0.35));
+            canvas.pixels[y * size + x] =
+                (static_cast<std::uint32_t>(alpha * 255.0) << 24) | Pack(c);
         }
     }
 
     ICONINFO info{};
     info.fIcon = TRUE;
-    info.hbmColor = color;
+    info.hbmColor = canvas.bitmap;
     info.hbmMask = mask;
     HICON icon = CreateIconIndirect(&info);
-    DeleteObject(color);
     DeleteObject(mask);
     return icon;
 }
@@ -1053,6 +1505,146 @@ void UpdateTrayIcon() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 主题（深色/浅色）：实时跟随系统
+// ---------------------------------------------------------------------------
+// 读取 Personalize 里的 0/1 值。AppsUseLightTheme 管应用窗口，
+// SystemUsesLightTheme 管任务栏/托盘区域。读不到时按浅色处理。
+bool SystemSettingIsLight(const wchar_t* valueName) {
+    DWORD value = 1;
+    DWORD size = sizeof(value);
+    const LONG result = RegGetValueW(
+        HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        valueName, RRF_RT_REG_DWORD, nullptr, &value, &size);
+    return result != ERROR_SUCCESS || value != 0;
+}
+
+HMODULE LoadSystemLibrary(const wchar_t* name) {
+    return LoadLibraryExW(name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+}
+
+// 让系统弹出菜单（托盘右键菜单）使用深色/浅色外观。
+// 使用 uxtheme 的未公开导出序号 135（SetPreferredAppMode）与 136（FlushMenuThemes），
+// 在 Windows 10 1903+ 与 Windows 11 上可用；取不到时静默跳过，菜单保持系统默认。
+void ApplyAppThemeMode(bool dark) {
+    static HMODULE uxtheme = LoadSystemLibrary(L"uxtheme.dll");
+    if (!uxtheme) return;
+    using SetPreferredAppModeFn = int(WINAPI*)(int);
+    using FlushMenuThemesFn = void(WINAPI*)();
+    const auto setMode = reinterpret_cast<SetPreferredAppModeFn>(
+        reinterpret_cast<void*>(GetProcAddress(uxtheme, MAKEINTRESOURCEA(135))));
+    const auto flush = reinterpret_cast<FlushMenuThemesFn>(
+        reinterpret_cast<void*>(GetProcAddress(uxtheme, MAKEINTRESOURCEA(136))));
+    if (setMode) setMode(dark ? 2 : 3);  // 2 = ForceDark, 3 = ForceLight
+    if (flush) flush();
+}
+
+void SetWindowThemeName(HWND hwnd, const wchar_t* name) {
+    static HMODULE uxtheme = LoadSystemLibrary(L"uxtheme.dll");
+    if (!uxtheme || !hwnd) return;
+    using SetWindowThemeFn = HRESULT(WINAPI*)(HWND, LPCWSTR, LPCWSTR);
+    const auto fn = reinterpret_cast<SetWindowThemeFn>(
+        reinterpret_cast<void*>(GetProcAddress(uxtheme, "SetWindowTheme")));
+    if (fn) fn(hwnd, name, nullptr);
+}
+
+void SetDarkTitleBar(HWND hwnd, bool dark) {
+    static HMODULE dwm = LoadSystemLibrary(L"dwmapi.dll");
+    if (!dwm || !hwnd) return;
+    using DwmSetWindowAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+    const auto fn = reinterpret_cast<DwmSetWindowAttributeFn>(
+        reinterpret_cast<void*>(GetProcAddress(dwm, "DwmSetWindowAttribute")));
+    if (!fn) return;
+    const BOOL value = dark ? TRUE : FALSE;
+    // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE；Windows 10 20H1 之前是 19。
+    if (FAILED(fn(hwnd, 20, &value, sizeof(value))))
+        fn(hwnd, 19, &value, sizeof(value));
+}
+
+// 托盘图标的配色跟随"任务栏"的深浅，而不是应用窗口的深浅。
+void RebuildTrayIcons() {
+    HICON oldRunning = g.iconRunning;
+    HICON oldStopped = g.iconStopped;
+    g.iconRunning = CreateStatusIcon(RGB(34, 177, 105), RGB(255, 255, 255));
+    g.iconStopped = g.taskbarDark
+        ? CreateStatusIcon(RGB(156, 161, 172), RGB(28, 29, 33))
+        : CreateStatusIcon(RGB(110, 116, 128), RGB(255, 255, 255));
+    if (g.trayAdded) UpdateTrayIcon();
+    if (oldRunning) DestroyIcon(oldRunning);
+    if (oldStopped) DestroyIcon(oldStopped);
+}
+
+void ApplyTheme(bool force) {
+    const bool dark = !SystemSettingIsLight(L"AppsUseLightTheme");
+    const bool taskbarDark = !SystemSettingIsLight(L"SystemUsesLightTheme");
+
+    if (force || !g.themeReady || dark != g.dark) {
+        g.dark = dark;
+        g.theme = dark ? &kDarkTheme : &kLightTheme;
+
+        HBRUSH oldBg = g.bgBrush;
+        HBRUSH oldPanel = g.panelBrush;
+        g.bgBrush = CreateSolidBrush(g.theme->bg);
+        g.panelBrush = CreateSolidBrush(g.theme->panel);
+        if (oldBg) DeleteObject(oldBg);
+        if (oldPanel) DeleteObject(oldPanel);
+
+        ApplyAppThemeMode(dark);
+        if (g.window) {
+            SetDarkTitleBar(g.window, dark);
+            SetWindowThemeName(g.log, dark ? L"DarkMode_Explorer" : L"Explorer");
+            RedrawWindow(g.window, nullptr, nullptr,
+                         RDW_INVALIDATE | RDW_ERASE | RDW_FRAME |
+                         RDW_ALLCHILDREN | RDW_UPDATENOW);
+        }
+    }
+
+    if (force || !g.themeReady || taskbarDark != g.taskbarDark) {
+        g.taskbarDark = taskbarDark;
+        RebuildTrayIcons();
+    }
+    g.themeReady = true;
+}
+
+// ---------------------------------------------------------------------------
+// 字体、布局、界面状态
+// ---------------------------------------------------------------------------
+HFONT MakeFont(const std::wstring& family, int tenthsOfPoint, int weight) {
+    LOGFONTW lf{};
+    lf.lfHeight = -MulDiv(tenthsOfPoint, g.dpi, 720);
+    lf.lfWeight = weight;
+    lf.lfCharSet = DEFAULT_CHARSET;
+    lf.lfQuality = CLEARTYPE_QUALITY;
+    wcscpy_s(lf.lfFaceName, family.substr(0, LF_FACESIZE - 1).c_str());
+    return CreateFontIndirectW(&lf);
+}
+
+void ApplyFonts() {
+    HFONT oldTitle = g.fontTitle, oldBody = g.fontBody, oldLog = g.fontLog;
+    g.fontTitle = MakeFont(g.uiFamily, 170, FW_SEMIBOLD);
+    g.fontBody = MakeFont(g.uiFamily, 100, FW_NORMAL);
+    g.fontLog = MakeFont(g.monoFamily, 100, FW_NORMAL);
+
+    auto set = [](HWND control, HFONT font) {
+        if (control) SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    };
+    set(g.title, g.fontTitle);
+    set(g.status, g.fontBody);
+    set(g.autoScrollLabel, g.fontBody);
+    set(g.log, g.fontLog);
+    if (g.clearButton) InvalidateRect(g.clearButton, nullptr, FALSE);
+
+    if (oldTitle) DeleteObject(oldTitle);
+    if (oldBody) DeleteObject(oldBody);
+    if (oldLog) DeleteObject(oldLog);
+}
+
+COLORREF StatusColor() {
+    const Theme& t = *g.theme;
+    return g.shuttingDown ? t.warning : g.running ? t.running : t.subtext;
+}
+
 void HideToTray() {
     AddTrayIcon();
     // 托盘图标不可用时绝不隐藏窗口，否则用户无法再打开它。
@@ -1064,12 +1656,13 @@ void UpdateUI() {
 
     if (g.toggle) {
         EnableWindow(g.toggle, !g.shuttingDown);
-        InvalidateRect(g.toggle, nullptr, TRUE);
+        InvalidateRect(g.toggle, nullptr, FALSE);
     }
     if (g.status) {
         SetWindowTextW(g.status,
             g.shuttingDown ? L"Stopping..." :
             g.running ? L"Running" : L"Stopped");
+        InvalidateRect(g.status, nullptr, TRUE);
     }
     if (g.title) {
         SetWindowTextW(g.title,
@@ -1085,23 +1678,49 @@ void LayoutControls(HWND hwnd) {
     const int width = rc.right;
     const int height = rc.bottom;
 
-    HDWP dwp = BeginDeferWindowPos(6);
+    const int margin = S(24);
+    const int headerRight = S(64) + S(16);  // 给右上角开关留出的宽度
+    const int panelTop = S(94);
+    const int panelBottom = height - S(68);
+    const int pad = S(10);
+    const int rowHeight = S(34);
+    const int rowTop = height - S(24) - rowHeight;
+
+    const RECT panel{margin, panelTop, std::max(margin + S(100), width - margin),
+                     std::max(panelTop + S(80), panelBottom)};
+    if (!EqualRect(&panel, &g.panelRect)) {
+        g.panelRect = panel;
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+
+    HDWP dwp = BeginDeferWindowPos(7);
     auto place = [&](HWND control, int x, int y, int w, int h) {
         if (control && dwp)
-            dwp = DeferWindowPos(dwp, control, nullptr, x, y, w, h,
+            dwp = DeferWindowPos(dwp, control, nullptr, x, y, std::max(1, w), std::max(1, h),
                                  SWP_NOZORDER | SWP_NOACTIVATE);
     };
 
-    const int logTop = 112;
-    place(g.title, 24, 18, std::max(50, width - 140), 28);
-    place(g.status, 24, 54, 180, 24);
-    place(g.toggle, width - 100, 28, 70, 42);
-    place(g.log, 20, logTop,
-          std::max(100, width - 40), std::max(80, height - logTop - 58));
-    place(g.clearButton, 20, height - 42, 100, 28);
-    place(g.autoScrollButton, 132, height - 42, 130, 28);
+    place(g.title, margin, S(20), width - 2 * margin - headerRight, S(32));
+    place(g.status, margin, S(54), width - 2 * margin - headerRight, S(24));
+    place(g.toggle, width - margin - S(64), S(26), S(64), S(34));
+    place(g.log, panel.left + pad, panel.top + pad,
+          (panel.right - panel.left) - 2 * pad, (panel.bottom - panel.top) - 2 * pad);
+
+    const int clearWidth = S(104);
+    const int switchWidth = S(44), switchHeight = S(24);
+    const int switchX = margin + clearWidth + S(20);
+    place(g.clearButton, margin, rowTop, clearWidth, rowHeight);
+    place(g.autoScrollSwitch, switchX, rowTop + (rowHeight - switchHeight) / 2,
+          switchWidth, switchHeight);
+    place(g.autoScrollLabel, switchX + switchWidth + S(10), rowTop, S(140), rowHeight);
 
     if (dwp) EndDeferWindowPos(dwp);
+}
+
+void ToggleAutoScroll() {
+    g.autoScroll = !g.autoScroll;
+    if (g.autoScrollSwitch) InvalidateRect(g.autoScrollSwitch, nullptr, FALSE);
+    if (g.autoScroll && g.log) SendMessageW(g.log, WM_VSCROLL, SB_BOTTOM, 0);
 }
 
 void ShowFromTray() {
@@ -1157,59 +1776,64 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
     switch (message) {
     case WM_CREATE: {
         g.window = hwnd;
+        g.dpi = QueryDpi(hwnd);
 
-        // 以管理员运行（TUN 模式常见）时，UIPI 会拦截来自普通权限 Explorer 的
-        // TaskbarCreated，导致 Explorer 重启后托盘图标永久丢失。显式放行。
+        // 以管理员运行（TUN 模式常见）时，UIPI 会拦截来自普通权限进程的消息，
+        // 显式放行 TaskbarCreated（Explorer 重启）与"唤起窗口"消息。
         if (g.taskbarCreated)
             ChangeWindowMessageFilterEx(hwnd, g.taskbarCreated, MSGFLT_ALLOW, nullptr);
         if (g.activateMessage)
             ChangeWindowMessageFilterEx(hwnd, g.activateMessage, MSGFLT_ALLOW, nullptr);
 
+        auto id = [](int value) {
+            return reinterpret_cast<HMENU>(static_cast<INT_PTR>(value));
+        };
+        const HINSTANCE inst = g.instance;
+        constexpr DWORD kChild = WS_CHILD | WS_VISIBLE;
+
         g.title = CreateWindowExW(0, L"STATIC", L"sing-box is stopped",
-            WS_CHILD | WS_VISIBLE, 24, 18, 400, 28,
-            hwnd, nullptr, nullptr, nullptr);
+            kChild | SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS,
+            0, 0, 10, 10, hwnd, nullptr, inst, nullptr);
         g.status = CreateWindowExW(0, L"STATIC", L"Stopped",
-            WS_CHILD | WS_VISIBLE, 24, 54, 180, 24,
-            hwnd, nullptr, nullptr, nullptr);
+            kChild | SS_LEFT | SS_NOPREFIX,
+            0, 0, 10, 10, hwnd, nullptr, inst, nullptr);
         g.toggle = CreateWindowExW(0, kToggleClass, L"",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 70, 42,
-            hwnd, reinterpret_cast<HMENU>(1001),
-            GetModuleHandleW(nullptr), nullptr);
-        g.log = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-            WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY |
-            ES_AUTOVSCROLL | WS_VSCROLL | ES_NOHIDESEL,
-            20, 112, 500, 300, hwnd, nullptr, nullptr, nullptr);
-        g.clearButton = CreateWindowExW(0, L"BUTTON", L"Clear logs",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            20, 0, 100, 28, hwnd, reinterpret_cast<HMENU>(1003),
-            nullptr, nullptr);
-        g.autoScrollButton = CreateWindowExW(0, L"BUTTON", L"Auto-scroll",
-            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-            132, 0, 130, 28, hwnd, reinterpret_cast<HMENU>(1004),
-            nullptr, nullptr);
+            kChild | WS_TABSTOP, 0, 0, 10, 10, hwnd, id(1001), inst, nullptr);
+        g.log = CreateWindowExW(0, L"EDIT", L"",
+            kChild | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL |
+            WS_VSCROLL | ES_NOHIDESEL,
+            0, 0, 10, 10, hwnd, nullptr, inst, nullptr);
+        g.clearButton = CreateWindowExW(0, kButtonClass, L"Clear logs",
+            kChild | WS_TABSTOP, 0, 0, 10, 10, hwnd, id(1003), inst, nullptr);
+        g.autoScrollSwitch = CreateWindowExW(0, kToggleClass, L"",
+            kChild | WS_TABSTOP, 0, 0, 10, 10, hwnd, id(1004), inst, nullptr);
+        g.autoScrollLabel = CreateWindowExW(0, L"STATIC", L"Auto-scroll",
+            kChild | SS_LEFT | SS_CENTERIMAGE | SS_NOTIFY | SS_NOPREFIX,
+            0, 0, 10, 10, hwnd, id(1005), inst, nullptr);
 
         // EDIT 默认只容纳约 3 万字符，超出后 EM_REPLACESEL 静默失败，日志"停更"。
         SendMessageW(g.log, EM_SETLIMITTEXT, 1000000, 0);
+        SendMessageW(g.log, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
+                     MAKELPARAM(S(4), S(4)));
 
-        HFONT guiFont = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
-        HFONT monoFont = static_cast<HFONT>(GetStockObject(ANSI_FIXED_FONT));
-        for (HWND control : {g.title, g.status, g.clearButton, g.autoScrollButton})
-            SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(guiFont), TRUE);
-        SendMessageW(g.log, WM_SETFONT, reinterpret_cast<WPARAM>(monoFont), TRUE);
-        SendMessageW(g.autoScrollButton, BM_SETCHECK,
-                     g.autoScroll ? BST_CHECKED : BST_UNCHECKED, 0);
-
-        g.iconRunning = CreateStatusIcon(RGB(22, 163, 96));
-        g.iconStopped = CreateStatusIcon(RGB(145, 145, 145));
-
+        ApplyFonts();
         LayoutControls(hwnd);
         OpenLogReader();
+        ApplyTheme(true);
         SetTimer(hwnd, kTimerId, kPollIntervalMs, nullptr);
         AddTrayIcon();
         UpdateUI();
         if (!g.startupNotice.empty()) AppendLog(g.startupNotice);
         return 0;
     }
+
+    case WM_GETMINMAXINFO: {
+        auto* info = reinterpret_cast<MINMAXINFO*>(lParam);
+        info->ptMinTrackSize.x = S(520);
+        info->ptMinTrackSize.y = S(420);
+        return 0;
+    }
+
     case WM_SIZE:
         if (wParam == SIZE_MINIMIZED) {
             // 不在 WM_SIZE 里直接隐藏（重入 + 最小化动画会出问题），投递后处理。
@@ -1218,6 +1842,57 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
             return 0;
         }
         LayoutControls(hwnd);
+        return 0;
+
+    case WM_DPICHANGED: {
+        g.dpi = HIWORD(wParam);
+        const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
+        SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                     suggested->right - suggested->left,
+                     suggested->bottom - suggested->top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        ApplyFonts();
+        SendMessageW(g.log, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
+                     MAKELPARAM(S(4), S(4)));
+        LayoutControls(hwnd);
+        InvalidateRect(hwnd, nullptr, TRUE);
+        return 0;
+    }
+
+    case WM_ERASEBKGND: {
+        if (!g.bgBrush || !g.theme) break;
+        HDC dc = reinterpret_cast<HDC>(wParam);
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        FillRect(dc, &client, g.bgBrush);
+        DrawRoundRectAA(dc, g.panelRect, S(12),
+                        g.theme->panel, g.theme->panelBorder, g.theme->bg);
+        return 1;
+    }
+
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLOREDIT: {
+        if (!g.bgBrush || !g.panelBrush || !g.theme) break;
+        HDC dc = reinterpret_cast<HDC>(wParam);
+        HWND control = reinterpret_cast<HWND>(lParam);
+        const Theme& t = *g.theme;
+        if (control == g.log) {  // 只读 EDIT 也会发 WM_CTLCOLORSTATIC
+            SetTextColor(dc, t.logText);
+            SetBkColor(dc, t.panel);
+            return reinterpret_cast<LRESULT>(g.panelBrush);
+        }
+        COLORREF color = t.text;
+        if (control == g.status) color = StatusColor();
+        else if (control == g.autoScrollLabel) color = t.subtext;
+        SetTextColor(dc, color);
+        SetBkColor(dc, t.bg);
+        return reinterpret_cast<LRESULT>(g.bgBrush);
+    }
+
+    // 系统主题/配色变化：立即跟随（同时 WM_TIMER 里也会轮询，双保险）。
+    case WM_SETTINGCHANGE:
+    case WM_THEMECHANGED:
+        ApplyTheme(false);
         return 0;
 
     case kHideToTrayMessage:
@@ -1244,10 +1919,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
             g.logLength = 0;
             return 0;
         case 1004:
-            g.autoScroll = SendMessageW(
-                g.autoScrollButton, BM_GETCHECK, 0, 0) == BST_CHECKED;
-            if (g.autoScroll)
-                SendMessageW(g.log, WM_VSCROLL, SB_BOTTOM, 0);
+        case 1005:
+            ToggleAutoScroll();
             return 0;
         case kMenuShow:
             ShowFromTray();
@@ -1289,6 +1962,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
 
     case WM_TIMER:
         if (wParam == kTimerId) {
+            ApplyTheme(false);  // 轮询系统主题（读两个注册表值，开销可忽略）
+
             // 窗口隐藏在托盘时不刷新日志框，省 CPU；显示时再补。
             if (IsWindowVisible(hwnd)) ReadLogFile();
 
@@ -1342,11 +2017,17 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
         if (g.running) CloseProcessHandles();
         if (g.iconRunning) { DestroyIcon(g.iconRunning); g.iconRunning = nullptr; }
         if (g.iconStopped) { DestroyIcon(g.iconStopped); g.iconStopped = nullptr; }
+        if (g.fontTitle) { DeleteObject(g.fontTitle); g.fontTitle = nullptr; }
+        if (g.fontBody) { DeleteObject(g.fontBody); g.fontBody = nullptr; }
+        if (g.fontLog) { DeleteObject(g.fontLog); g.fontLog = nullptr; }
+        if (g.bgBrush) { DeleteObject(g.bgBrush); g.bgBrush = nullptr; }
+        if (g.panelBrush) { DeleteObject(g.panelBrush); g.panelBrush = nullptr; }
         PostQuitMessage(0);
         return 0;
     }
     return DefWindowProcW(hwnd, message, wParam, lParam);
 }
+
 
 void ActivateExistingInstance() {
     // 第一个实例可能还在创建窗口，最多等 3 秒。
@@ -1389,31 +2070,47 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
 
     if (!LoadConfig()) return 1;
 
+    g.instance = instance;
     g.taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
-
-    WNDCLASSW toggleClass{};
-    toggleClass.lpfnWndProc = ToggleProc;
-    toggleClass.hInstance = instance;
-    toggleClass.lpszClassName = kToggleClass;
-    toggleClass.hCursor = LoadCursorW(nullptr, IDC_HAND);
-    toggleClass.hbrBackground = GetSysColorBrush(COLOR_BTNFACE);
-    if (!RegisterClassW(&toggleClass)) return 1;
+    LoadEmbeddedFonts(instance);   // 装入 resources/ 里编译进 exe 的字体
+    g.dpi = QueryDpi(nullptr);     // 先用系统 DPI 估算初始窗口大小
 
     INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&controls);
 
-    WNDCLASSW windowClass{};
+    WNDCLASSW switchClass{};
+    switchClass.lpfnWndProc = SwitchProc;
+    switchClass.hInstance = instance;
+    switchClass.lpszClassName = kToggleClass;
+    switchClass.hCursor = LoadCursorW(nullptr, IDC_HAND);
+    if (!RegisterClassW(&switchClass)) return 1;
+
+    WNDCLASSW buttonClass{};
+    buttonClass.lpfnWndProc = ButtonProc;
+    buttonClass.hInstance = instance;
+    buttonClass.lpszClassName = kButtonClass;
+    buttonClass.hCursor = LoadCursorW(nullptr, IDC_HAND);
+    if (!RegisterClassW(&buttonClass)) return 1;
+
+    WNDCLASSEXW windowClass{};
+    windowClass.cbSize = sizeof(windowClass);
+    windowClass.style = CS_HREDRAW | CS_VREDRAW;
     windowClass.lpfnWndProc = WindowProc;
     windowClass.hInstance = instance;
     windowClass.lpszClassName = kWindowClass;
     windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    windowClass.hbrBackground = GetSysColorBrush(COLOR_BTNFACE);
-    if (!RegisterClassW(&windowClass)) return 1;
+    windowClass.hbrBackground = nullptr;  // 背景由 WM_ERASEBKGND 按主题绘制
+    // 窗口/任务栏图标：使用 app.rc 里的 IDI_APP(101)，没有则回退系统默认。
+    windowClass.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(101));
+    windowClass.hIconSm = static_cast<HICON>(LoadImageW(
+        instance, MAKEINTRESOURCEW(101), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
+    if (!RegisterClassExW(&windowClass)) return 1;
 
     HWND hwnd = CreateWindowExW(
         0, kWindowClass, L"sing-box Launcher",
-        WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, CW_USEDEFAULT, 680, 540,
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        CW_USEDEFAULT, CW_USEDEFAULT, S(700), S(560),
         nullptr, nullptr, instance, nullptr);
     if (!hwnd) return 1;
 

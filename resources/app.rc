@@ -1,4 +1,7 @@
 #define IDI_APP 101
 
+// 使用中性资源语言，避免与工具链提供的 manifest 发生语言冲突。
+LANGUAGE 0, 0
+
 IDI_APP ICON "app.ico"
 1 24 "app.manifest"
