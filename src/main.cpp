@@ -54,6 +54,7 @@ struct Config {
     std::wstring logFile = L"sing-box.log";  // 为空表示不写日志文件
     bool autoScroll = true;
 
+    bool exitOnClose = true;
     bool minimizeToTray = true;
     bool stopOnExit = true;
     DWORD stopTimeoutMs = 5000;              // 0 = 立即强制结束
@@ -265,15 +266,18 @@ constexpr char kDefaultConfig[] = R"JSON({
 
     // File that receives the program's output and is shown in the launcher.
     // Use "" to disable log-file output; the built-in viewer still shows process output.
-    "log_file": "sing-box.log",
+    "log_file": "",
 
     // Keep the log view scrolled to the newest line.
     "auto_scroll": true,
 
-    // Closing or minimizing the window hides it to the tray.
+    // true: closing stops sing-box and exits; false: closing only hides to tray.
+    "exit_on_close": true,
+
+    // Minimize the window to the tray.
     "minimize_to_tray": true,
 
-    // Stop the program when the launcher exits.
+    // Stop the program when exiting through the tray menu.
     "stop_on_exit": true,
 
     // On stop: ask the program to exit and wait this many milliseconds,
@@ -305,6 +309,7 @@ std::string MigrateLegacyConfig(const json& old) {
     out["log_file"] = logging.value("enabled", true)
         ? logging.value("file", "sing-box.log") : std::string();
     out["auto_scroll"] = logging.value("auto_scroll", true);
+    out["exit_on_close"] = true;
     out["minimize_to_tray"] = launcher.value("minimize_to_tray", true);
     out["stop_on_exit"] = launcher.value("stop_on_exit", true);
     out["stop_timeout_ms"] =
@@ -358,6 +363,7 @@ bool LoadConfig() {
         config.logFile = JsonString(root, "log_file", "sing-box.log");
         config.loggingEnabled = !config.logFile.empty();
         config.autoScroll = root.value("auto_scroll", true);
+        config.exitOnClose = root.value("exit_on_close", true);
         config.minimizeToTray = root.value("minimize_to_tray", true);
         config.stopOnExit = root.value("stop_on_exit", true);
         config.stopTimeoutMs = static_cast<DWORD>(
@@ -1018,8 +1024,8 @@ void OnStopDone(bool exited) {
     if (g.exitAfterStop) FinishExit();
 }
 
-void ExitApplication() {
-    if (g.running && g.config.stopOnExit) {
+void ExitApplication(bool stopRunning = false) {
+    if (g.running && (stopRunning || g.config.stopOnExit)) {
         BeginStop(true);
         return;
     }
@@ -2134,15 +2140,15 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
         return 0;
 
     case WM_CLOSE:
-        if (!g.exitRequested && g.config.minimizeToTray) {
-            AddTrayIcon();
-            if (g.trayAdded) {
-                ShowWindow(hwnd, SW_HIDE);
-                return 0;
-            }
-            // 没有托盘图标就不能藏起来，直接按退出处理。
+        if (g.exitRequested) return 0;
+        if (g.config.exitOnClose) {
+            ExitApplication(true);
+            return 0;
         }
-        ExitApplication();
+        AddTrayIcon();
+        if (g.trayAdded) {
+            ShowWindow(hwnd, SW_HIDE);
+        }
         return 0;
 
     case WM_QUERYENDSESSION:
