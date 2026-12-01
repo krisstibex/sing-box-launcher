@@ -162,6 +162,7 @@ struct App {
     HANDLE logReader = INVALID_HANDLE_VALUE;
     std::uint64_t logOffset = 0;
     std::string utf8Carry;
+    int ansiState = 0;  // StripAnsi 的状态机：0 正常 / 1 刚读到 ESC / 2 在 CSI 序列内
     bool logNeedsAlign = false;
     bool logLastCR = false;
     size_t logLength = 0;
@@ -509,6 +510,17 @@ void SetLogSelectionFormat(COLORREF color, bool bold) {
                  reinterpret_cast<LPARAM>(&format));
 }
 
+// 日志框当前真实字符数，单位与 EM_SETSEL 一致（RichEdit 里一个换行只占 1 个位置，
+// 而我们写入的 "\r\n" 是 2 个 wchar_t，不能用 text.size() 累加来推算位置）。
+size_t LogControlLength() {
+    GETTEXTLENGTHEX request{};
+    request.flags = GTL_NUMCHARS;
+    request.codepage = 1200;  // UTF-16
+    const LRESULT length = SendMessageW(
+        g.log, EM_GETTEXTLENGTHEX, reinterpret_cast<WPARAM>(&request), 0);
+    return length < 0 ? 0 : static_cast<size_t>(length);
+}
+
 void RehighlightLog() {
     if (!g.log) return;
 
@@ -527,37 +539,45 @@ void RehighlightLog() {
         SendMessageW(g.log, EM_GETFIRSTVISIBLELINE, 0, 0));
 
     SendMessageW(g.log, WM_SETREDRAW, FALSE, 0);
-    SendMessageW(g.log, EM_SETSEL, 0, copied);
+    SendMessageW(g.log, EM_SETSEL, 0, -1);
     SetLogSelectionFormat(g.logTheme->text, false);
 
+    // GetWindowTextW 可能返回 "\r\n" 或单个 "\r"，而 EM_SETSEL 里换行只占 1 个位置，
+    // 所以单独维护 startCp（控件坐标），遇到 "\r\n" 只算 1。
     const std::wstring_view contents(text.data(), static_cast<size_t>(copied));
     size_t start = 0;
+    size_t startCp = 0;
     while (start < contents.size()) {
-        const size_t newline = contents.find(L'\n', start);
-        const size_t end = newline == std::wstring_view::npos
-            ? contents.size() : newline + 1;
-        size_t contentEnd = newline == std::wstring_view::npos
-            ? end : newline;
-        if (contentEnd > start && contents[contentEnd - 1] == L'\r')
-            --contentEnd;
+        size_t contentEnd = start;
+        while (contentEnd < contents.size() &&
+               contents[contentEnd] != L'\r' && contents[contentEnd] != L'\n')
+            ++contentEnd;
+        size_t end = contentEnd;
+        if (end < contents.size()) {
+            end += (contents[end] == L'\r' && end + 1 < contents.size() &&
+                    contents[end + 1] == L'\n') ? 2 : 1;
+        }
+        const size_t lineCp = (contentEnd - start) + (end > contentEnd ? 1 : 0);
 
         const LogLevel level = ClassifyLogLine(
             contents.substr(start, contentEnd - start));
         if (level != LogLevel::Normal) {
-            SendMessageW(g.log, EM_SETSEL, static_cast<WPARAM>(start),
-                         static_cast<LPARAM>(end));
+            SendMessageW(g.log, EM_SETSEL, static_cast<WPARAM>(startCp),
+                         static_cast<LPARAM>(startCp + lineCp));
             SetLogSelectionFormat(LogLevelColor(level),
                                   level == LogLevel::Error ||
                                   level == LogLevel::Warning);
         }
         start = end;
+        startCp += lineCp;
     }
 
-    SendMessageW(g.log, EM_SETSEL, copied, copied);
+    SendMessageW(g.log, EM_SETSEL, static_cast<WPARAM>(startCp),
+                 static_cast<LPARAM>(startCp));
     SetLogSelectionFormat(g.logTheme->text, false);
     SendMessageW(g.log, EM_SETSEL,
-                 std::min<DWORD>(selectionStart, static_cast<DWORD>(copied)),
-                 std::min<DWORD>(selectionEnd, static_cast<DWORD>(copied)));
+                 std::min<DWORD>(selectionStart, static_cast<DWORD>(startCp)),
+                 std::min<DWORD>(selectionEnd, static_cast<DWORD>(startCp)));
     const int nowVisible = static_cast<int>(
         SendMessageW(g.log, EM_GETFIRSTVISIBLELINE, 0, 0));
     SendMessageW(g.log, WM_SETREDRAW, TRUE, 0);
@@ -588,7 +608,7 @@ void AppendLog(const std::wstring& text) {
                 ? g.logCurrentLineStart - static_cast<size_t>(cut) : 0;
             firstVisible = std::max(0, firstVisible - cutLine);
         }
-        g.logLength = static_cast<size_t>(GetWindowTextLengthW(g.log));
+        g.logLength = LogControlLength();
     }
 
     const size_t insertionStart = g.logLength;
@@ -597,7 +617,19 @@ void AppendLog(const std::wstring& text) {
     SetLogSelectionFormat(g.logTheme->text, false);
     SendMessageW(g.log, EM_REPLACESEL, FALSE,
                  reinterpret_cast<LPARAM>(text.c_str()));
-    g.logLength += text.size();
+
+    // 以控件实际长度为准，并由此判断 "\r\n" 在控件里占 1 还是 2 个位置，
+    // 保证下面算出的着色区间与 EM_SETSEL 的坐标一致。
+    g.logLength = LogControlLength();
+    size_t newlineCount = 0;
+    for (wchar_t ch : text) if (ch == L'\n') ++newlineCount;
+    const size_t realDelta = g.logLength - std::min(g.logLength, insertionStart);
+    const size_t shrinkPerNewline =
+        (newlineCount > 0 && realDelta == text.size()) ? 0 : 1;
+    size_t newlinesSeen = 0;
+    auto toCp = [&](size_t textOffset) {
+        return insertionStart + textOffset - newlinesSeen * shrinkPerNewline;
+    };
 
     constexpr size_t kMaxLevelPrefixChars = 256;
     size_t offset = 0;
@@ -617,18 +649,20 @@ void AppendLog(const std::wstring& text) {
             g.logCurrentLinePrefix.append(text, offset, prefixLength);
         }
 
+        if (newline != std::wstring::npos) ++newlinesSeen;  // 本行的换行也计入 end
+
         const LogLevel level = ClassifyLogLine(g.logCurrentLinePrefix);
         if (level != LogLevel::Normal) {
             SendMessageW(g.log, EM_SETSEL,
                          static_cast<WPARAM>(g.logCurrentLineStart),
-                         static_cast<LPARAM>(insertionStart + end));
+                         static_cast<LPARAM>(toCp(end)));
             SetLogSelectionFormat(LogLevelColor(level),
                                   level == LogLevel::Error ||
                                   level == LogLevel::Warning);
         }
 
         if (newline != std::wstring::npos) {
-            g.logCurrentLineStart = insertionStart + end;
+            g.logCurrentLineStart = toCp(end);
             g.logCurrentLinePrefix.clear();
         }
         offset = end;
@@ -687,7 +721,39 @@ void CloseLogReader() {
     }
 }
 
+// 去掉 ANSI/VT 转义序列（如 ESC[36m、ESC[0m）。sing-box 在管道里仍会输出颜色码，
+// 而 RichEdit 不解析它们：ESC 不可见，只剩 "[36mINFO[0m" 这样的文本，
+// 并且 INFO 前面紧贴字母 m，会让 ClassifyLogLine 的整词匹配失败，整行就没有着色。
+// 转义序列全是 ASCII，不会和 UTF-8 多字节序列冲突，所以可以在字节层面处理；
+// 状态放在 g.ansiState 里，序列被拆在两次读取之间也不会漏。
+std::string StripAnsi(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    for (const char c : in) {
+        const unsigned char b = static_cast<unsigned char>(c);
+        switch (g.ansiState) {
+        case 0:
+            if (b == 0x1B) g.ansiState = 1;
+            else out.push_back(c);
+            break;
+        case 1:  // ESC 之后：'[' 进入 CSI，其他双字节转义直接丢弃
+            g.ansiState = (b == '[') ? 2 : 0;
+            break;
+        case 2:  // CSI：参数/中间字节 0x20-0x3F，终止字节 0x40-0x7E
+            if (b >= 0x40 && b <= 0x7E) {
+                g.ansiState = 0;
+            } else if (b < 0x20 || b > 0x3F) {
+                g.ansiState = 0;  // 非法字节，放弃这个序列并保留该字节
+                out.push_back(c);
+            }
+            break;
+        }
+    }
+    return out;
+}
+
 void AppendDecodedLogData(std::string data) {
+    data = StripAnsi(data);
     if (!g.utf8Carry.empty()) {
         std::string combined = std::move(g.utf8Carry);
         g.utf8Carry.clear();
@@ -758,6 +824,7 @@ void ReadLogFile() {
     if (fileSize < g.logOffset) {
         g.logOffset = 0;
         g.utf8Carry.clear();
+        g.ansiState = 0;
     }
     if (fileSize == g.logOffset) return;
 
@@ -765,6 +832,7 @@ void ReadLogFile() {
     if (fileSize - g.logOffset > kMaxCatchUpBytes) {
         g.logOffset = fileSize - kMaxCatchUpBytes;
         g.utf8Carry.clear();
+        g.ansiState = 0;
         g.logNeedsAlign = true;
     }
 
@@ -872,6 +940,7 @@ void ResetLogView() {
     g.logCurrentLineStart = 0;
     g.logCurrentLinePrefix.clear();
     g.utf8Carry.clear();
+    g.ansiState = 0;
     g.logLastCR = false;
     g.logNeedsAlign = false;
 
