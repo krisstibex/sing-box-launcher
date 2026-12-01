@@ -36,10 +36,10 @@ jobs:
       - name: Configure
         shell: pwsh
         run: |
-          $toolchain = "$env:USERPROFILE\scoop\apps\mingw-winlibs-llvm-ucrt\current\bin"
+          $toolchain = (Resolve-Path "$env:USERPROFILE\scoop\apps\mingw-winlibs-llvm-ucrt\current\bin").Path.Replace('\', '/')
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release `
-            "-DCMAKE_CXX_COMPILER=$toolchain\x86_64-w64-mingw32-g++.exe" `
-            "-DCMAKE_RC_COMPILER=$toolchain\windres.exe"
+            "-DCMAKE_CXX_COMPILER=$toolchain/x86_64-w64-mingw32-g++.exe" `
+            "-DCMAKE_RC_COMPILER=$toolchain/windres.exe"
 
       - name: Build
         shell: pwsh
