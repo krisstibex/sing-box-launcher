@@ -1,0 +1,29 @@
+# CMake build directories
+/build/
+/cmake-build-*/
+/.build/
+/out/
+
+# CMake-generated files
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+
+# Compiled artifacts
+*.exe
+*.dll
+*.obj
+*.o
+*.lib
+*.a
+*.pdb
+*.ilk
+
+# IDE and editor files
+.vs/
+.idea/
+*.suo
+*.user
+
+# Runtime logs
+*.log
