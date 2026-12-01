@@ -1,0 +1,59 @@
+name: Build and release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install WinLibs toolchain
+        shell: pwsh
+        run: |
+          Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
+          Invoke-RestMethod -Uri https://get.scoop.sh | Invoke-Expression
+          scoop bucket add versions
+          scoop install versions/mingw-winlibs-llvm-ucrt
+          "$env:USERPROFILE\scoop\apps\mingw-winlibs-llvm-ucrt\current\bin" >> $env:GITHUB_PATH
+
+      - name: Generate timestamp version
+        shell: pwsh
+        run: |
+          $version = (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss', [System.Globalization.CultureInfo]::InvariantCulture)
+          "VERSION=$version" >> $env:GITHUB_ENV
+          "TAG=$version" >> $env:GITHUB_ENV
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          $toolchain = "$env:USERPROFILE\scoop\apps\mingw-winlibs-llvm-ucrt\current\bin"
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            "-DCMAKE_CXX_COMPILER=$toolchain\x86_64-w64-mingw32-g++.exe" `
+            "-DCMAKE_RC_COMPILER=$toolchain\windres.exe"
+
+      - name: Build
+        shell: pwsh
+        run: cmake --build build --parallel
+
+      - name: Prepare release asset
+        shell: pwsh
+        run: Copy-Item "build/bin/sing-box-launcher.exe" "sing-box-launcher-$env:VERSION.exe"
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: ${{ env.TAG }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          files: sing-box-launcher-${{ env.VERSION }}.exe
