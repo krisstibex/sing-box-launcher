@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -33,8 +34,10 @@ constexpr wchar_t kButtonClass[] = L"sing-box.Launcher.Button";  // 按钮控件
 constexpr UINT kTrayMessage = WM_APP + 1;
 constexpr UINT kStopDoneMessage = WM_APP + 2;
 constexpr UINT kHideToTrayMessage = WM_APP + 3;
+constexpr UINT kElevationHandoffMessage = WM_APP + 4;
 constexpr UINT_PTR kTimerId = 1;
 constexpr UINT kPollIntervalMs = 300;  // 日志刷新/进程检测间隔
+constexpr wchar_t kElevatedStartArgument[] = L"--sing-box-launcher-elevated-start";
 
 constexpr int kMenuShow = 2001;
 constexpr int kMenuStart = 2002;
@@ -52,6 +55,7 @@ struct Config {
     std::vector<std::wstring> arguments = {L"run", L"-c", L"config.json"};
     std::wstring workingDirectory = L".";
     bool showConsole = false;
+    bool runAsAdmin = true;
 
     std::wstring logFile = L"sing-box.log";  // 为空表示不写日志文件
     bool autoScroll = true;
@@ -113,6 +117,8 @@ struct App {
 
     PROCESS_INFORMATION process{};
     HANDLE job = nullptr;
+    HANDLE instanceMutex = nullptr;
+    bool startAfterElevation = false;
 
     NOTIFYICONDATAW tray{};
     HICON iconRunning = nullptr;
@@ -283,6 +289,9 @@ constexpr char kDefaultConfig[] = R"JSON({
     // Show the program's own console window.
     "show_console": false,
 
+    // Request administrator privileges only when starting sing-box.
+    "run_as_admin": true,
+
     // File that receives the program's output and is shown in the launcher.
     // Use "" to disable log-file output; the built-in viewer still shows process output.
     "log_file": "",
@@ -325,6 +334,7 @@ std::string MigrateLegacyConfig(const json& old) {
     out["arguments"] = application.value("arguments", json::array());
     out["working_directory"] = application.value("working_directory", ".");
     out["show_console"] = startup.value("show_console", false);
+    out["run_as_admin"] = true;
     out["log_file"] = logging.value("enabled", true)
         ? logging.value("file", "sing-box.log") : std::string();
     out["auto_scroll"] = logging.value("auto_scroll", true);
@@ -379,6 +389,7 @@ bool LoadConfig() {
         config.executable = JsonString(root, "executable", "sing-box.exe");
         config.workingDirectory = JsonString(root, "working_directory", ".");
         config.showConsole = root.value("show_console", false);
+        config.runAsAdmin = root.value("run_as_admin", true);
         config.logFile = JsonString(root, "log_file", "sing-box.log");
         config.loggingEnabled = !config.logFile.empty();
         config.autoScroll = root.value("auto_scroll", true);
@@ -935,6 +946,64 @@ HANDLE CreateProcessJob() {
     return job;
 }
 
+bool IsCurrentProcessElevated() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+        throw std::runtime_error(
+            "OpenProcessToken failed. Error: " + std::to_string(GetLastError()));
+
+    TOKEN_ELEVATION elevation{};
+    DWORD size = sizeof(elevation);
+    const BOOL success = GetTokenInformation(
+        token, TokenElevation, &elevation, sizeof(elevation), &size);
+    const DWORD error = success ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(token);
+    if (!success)
+        throw std::runtime_error(
+            "GetTokenInformation failed. Error: " + std::to_string(error));
+    return elevation.TokenIsElevated != 0;
+}
+
+bool RequestElevationAndRestart() {
+    std::vector<wchar_t> path(32768);
+    const DWORD length = GetModuleFileNameW(
+        nullptr, path.data(), static_cast<DWORD>(path.size()));
+    if (length == 0 || length >= path.size())
+        throw std::runtime_error("Cannot resolve launcher executable path");
+
+    SHELLEXECUTEINFOW execute{};
+    execute.cbSize = sizeof(execute);
+    execute.fMask = SEE_MASK_NOCLOSEPROCESS;
+    execute.lpVerb = L"runas";
+    execute.lpFile = path.data();
+    execute.lpParameters = kElevatedStartArgument;
+    execute.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&execute)) {
+        const DWORD error = GetLastError();
+        if (error == ERROR_CANCELLED) {
+            AppendLog(L"[Launcher] Administrator permission request was cancelled.\r\n");
+            return false;
+        }
+        throw std::runtime_error(
+            "ShellExecuteEx failed. Error: " + std::to_string(error));
+    }
+
+    if (!PostMessageW(g.window, kElevationHandoffMessage, 0, 0)) {
+        const DWORD error = GetLastError();
+        if (execute.hProcess) {
+            TerminateProcess(execute.hProcess, 1);
+            WaitForSingleObject(execute.hProcess, 1000);
+            CloseHandle(execute.hProcess);
+        }
+        throw std::runtime_error(
+            "Could not hand off to the elevated launcher. Error: " +
+            std::to_string(error));
+    }
+
+    if (execute.hProcess) CloseHandle(execute.hProcess);
+    return true;
+}
+
 bool StartProcess() {
     if (g.running || g.shuttingDown) return g.running;
 
@@ -959,6 +1028,11 @@ bool StartProcess() {
 
         if (!fs::exists(executable) || !fs::is_regular_file(executable)) {
             ShowError(L"Executable not found:\r\n" + executable.wstring());
+            return false;
+        }
+
+        if (g.config.runAsAdmin && !IsCurrentProcessElevated()) {
+            RequestElevationAndRestart();
             return false;
         }
 
@@ -2182,6 +2256,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
         AddTrayIcon();
         UpdateUI();
         if (!g.startupNotice.empty()) AppendLog(g.startupNotice);
+        if (g.startAfterElevation)
+            PostMessageW(hwnd, WM_COMMAND, MAKEWPARAM(1001, 0), 0);
         return 0;
     }
 
@@ -2259,6 +2335,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
 
     case kStopDoneMessage:
         OnStopDone(wParam != 0);
+        return 0;
+
+    case kElevationHandoffMessage:
+        FinishExit();
         return 0;
 
     case WM_COMMAND:
@@ -2387,6 +2467,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
         if (g.bgBrush) { DeleteObject(g.bgBrush); g.bgBrush = nullptr; }
         if (g.panelBrush) { DeleteObject(g.panelBrush); g.panelBrush = nullptr; }
         if (g.logBrush) { DeleteObject(g.logBrush); g.logBrush = nullptr; }
+        if (g.instanceMutex) {
+            CloseHandle(g.instanceMutex);
+            g.instanceMutex = nullptr;
+        }
         PostQuitMessage(0);
         return 0;
     }
@@ -2408,22 +2492,60 @@ void ActivateExistingInstance() {
         Sleep(100);
     }
 }
+
+bool IsElevatedStartCommandLine(const wchar_t* commandLine) {
+    if (!commandLine) return false;
+    while (*commandLine == L' ' || *commandLine == L'\t')
+        ++commandLine;
+
+    size_t length = std::wcslen(commandLine);
+    while (length > 0 &&
+           (commandLine[length - 1] == L' ' || commandLine[length - 1] == L'\t'))
+        --length;
+
+    return length == std::wcslen(kElevatedStartArgument) &&
+        std::wcsncmp(commandLine, kElevatedStartArgument, length) == 0;
+}
 } // namespace
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int showCommand) {
     // 单实例：必须放在最前面，这样第二个实例不会读写配置、也不会弹任何对话框。
+    const bool elevatedStart = IsElevatedStartCommandLine(commandLine);
     g.activateMessage = RegisterWindowMessageW(L"sing-box.Launcher.Activate");
-    SetLastError(0);
-    HANDLE instanceMutex = CreateMutexW(
-        nullptr, FALSE, L"Local\\sing-box-launcher.SingleInstance");
-    const DWORD mutexError = GetLastError();
-    // 已存在；或者对方是管理员权限创建的、本实例无权打开（ACCESS_DENIED），同样视为已运行。
-    if (mutexError == ERROR_ALREADY_EXISTS ||
-        (!instanceMutex && mutexError == ERROR_ACCESS_DENIED)) {
+    HANDLE instanceMutex = nullptr;
+    for (int attempt = 0;; ++attempt) {
+        SetLastError(0);
+        HANDLE candidate = CreateMutexW(
+            nullptr, FALSE, L"Local\\sing-box-launcher.SingleInstance");
+        const DWORD mutexError = GetLastError();
+        const bool alreadyExists = mutexError == ERROR_ALREADY_EXISTS ||
+            (!candidate && mutexError == ERROR_ACCESS_DENIED);
+
+        if (!alreadyExists) {
+            if (!candidate) {
+                ShowError(L"Could not create the single-instance mutex. Error: " +
+                          std::to_wstring(mutexError));
+                return 1;
+            }
+            instanceMutex = candidate;
+            break;
+        }
+
+        if (candidate) CloseHandle(candidate);
+        if (elevatedStart && attempt < 100) {
+            Sleep(100);
+            continue;
+        }
+        if (elevatedStart) {
+            ShowError(L"Could not take over the launcher after elevation.");
+            return 1;
+        }
+
         ActivateExistingInstance();
-        if (instanceMutex) CloseHandle(instanceMutex);
         return 0;
     }
+    g.instanceMutex = instanceMutex;
+    g.startAfterElevation = elevatedStart;
 
     try {
         g.baseDirectory = GetExecutableDirectory();
@@ -2495,6 +2617,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
         DispatchMessageW(&message);
     }
     if (g.richEditModule) FreeLibrary(g.richEditModule);
-    if (instanceMutex) CloseHandle(instanceMutex);
+    if (g.instanceMutex) CloseHandle(g.instanceMutex);
     return static_cast<int>(message.wParam);
 }
