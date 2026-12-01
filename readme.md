@@ -115,6 +115,36 @@ build/
 
 修改后需要重新编译。
 
+### Start at Login
+1. 在当前文件夹打开具有管理员权限的终端
+2. 运行下面的powershell脚本
+```powershell
+$exe = (Resolve-Path ".\sing-box-launcher.exe").Path
+$dir = Split-Path $exe
+$task = "sing-box-launcher"
+
+$action = New-ScheduledTaskAction `
+    -Execute $exe `
+    -WorkingDirectory $dir
+
+$trigger = New-ScheduledTaskTrigger `
+    -AtLogOn `
+    -User "$env:USERDOMAIN\$env:USERNAME"
+
+$principal = New-ScheduledTaskPrincipal `
+    -UserId "$env:USERDOMAIN\$env:USERNAME" `
+    -LogonType Interactive `
+    -RunLevel Highest
+
+Register-ScheduledTask `
+    -TaskName $task `
+    -Action $action `
+    -Trigger $trigger `
+    -Principal $principal `
+    -Description "Start sing-box-launcher with administrator privileges at logon" `
+    -Force
+```
+
 ## Project Structure
 
 ```text
