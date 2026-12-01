@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <commctrl.h>
+#include <richedit.h>
 #include <shellapi.h>
 
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "json.hpp"
@@ -82,6 +84,18 @@ const Theme kDarkTheme{
     RGB(44, 46, 52), RGB(56, 59, 66), RGB(40, 42, 47), RGB(66, 69, 77),
     RGB(214, 217, 224)};
 
+struct LogTheme {
+    COLORREF background, text, error, warning, info, debug;
+};
+
+const LogTheme kLatteLogTheme{
+    RGB(239, 241, 245), RGB(76, 79, 105), RGB(210, 15, 57),
+    RGB(254, 100, 11), RGB(30, 102, 245), RGB(156, 160, 176)};
+
+const LogTheme kMochaLogTheme{
+    RGB(30, 30, 46), RGB(205, 214, 244), RGB(243, 139, 168),
+    RGB(250, 179, 135), RGB(137, 180, 250), RGB(127, 132, 156)};
+
 struct App {
     HWND window = nullptr;
     HWND title = nullptr;
@@ -114,12 +128,15 @@ struct App {
     bool dark = false;
     bool taskbarDark = true;
     const Theme* theme = &kLightTheme;
+    const LogTheme* logTheme = &kLatteLogTheme;
     HBRUSH bgBrush = nullptr;
     HBRUSH panelBrush = nullptr;
+    HBRUSH logBrush = nullptr;
     RECT panelRect{};
     HFONT fontTitle = nullptr;
     HFONT fontBody = nullptr;
     HFONT fontLog = nullptr;
+    HMODULE richEditModule = nullptr;
     std::wstring uiFamily = L"Segoe UI";
     std::wstring monoFamily = L"Consolas";
     ULONGLONG trayRetryTick = 0;
@@ -142,6 +159,8 @@ struct App {
     bool logNeedsAlign = false;
     bool logLastCR = false;
     size_t logLength = 0;
+    size_t logCurrentLineStart = 0;
+    std::wstring logCurrentLinePrefix;
 };
 
 App g;
@@ -396,6 +415,146 @@ bool LoadConfig() {
     }
 }
 
+enum class LogLevel {
+    Normal,
+    Error,
+    Warning,
+    Info,
+    Debug
+};
+
+struct LogLevelToken {
+    std::wstring_view text;
+    LogLevel level;
+};
+
+bool IsLogWordCharacter(wchar_t ch) {
+    return (ch >= L'a' && ch <= L'z') ||
+        (ch >= L'A' && ch <= L'Z') ||
+        (ch >= L'0' && ch <= L'9') || ch == L'_';
+}
+
+bool MatchesLogToken(std::wstring_view line, size_t position,
+                     std::wstring_view token) {
+    if (position > 0 && IsLogWordCharacter(line[position - 1])) return false;
+    if (position + token.size() < line.size() &&
+        IsLogWordCharacter(line[position + token.size()]))
+        return false;
+
+    for (size_t i = 0; i < token.size(); ++i) {
+        wchar_t ch = line[position + i];
+        if (ch >= L'A' && ch <= L'Z') ch += L'a' - L'A';
+        if (ch != token[i]) return false;
+    }
+    return true;
+}
+
+LogLevel ClassifyLogLine(std::wstring_view line) {
+    static constexpr std::array<LogLevelToken, 8> tokens{{
+        {L"fatal", LogLevel::Error},
+        {L"panic", LogLevel::Error},
+        {L"error", LogLevel::Error},
+        {L"warning", LogLevel::Warning},
+        {L"warn", LogLevel::Warning},
+        {L"info", LogLevel::Info},
+        {L"debug", LogLevel::Debug},
+        {L"trace", LogLevel::Debug},
+    }};
+
+    size_t firstMatch = std::wstring_view::npos;
+    LogLevel level = LogLevel::Normal;
+    for (const auto& token : tokens) {
+        if (token.text.size() > line.size()) continue;
+        for (size_t i = 0; i + token.text.size() <= line.size(); ++i) {
+            if (i >= firstMatch) break;
+            if (MatchesLogToken(line, i, token.text)) {
+                firstMatch = i;
+                level = token.level;
+                break;
+            }
+        }
+    }
+    return level;
+}
+
+COLORREF LogLevelColor(LogLevel level) {
+    switch (level) {
+    case LogLevel::Error: return g.logTheme->error;
+    case LogLevel::Warning: return g.logTheme->warning;
+    case LogLevel::Info: return g.logTheme->info;
+    case LogLevel::Debug: return g.logTheme->debug;
+    case LogLevel::Normal: return g.logTheme->text;
+    }
+    return g.logTheme->text;
+}
+
+void SetLogSelectionFormat(COLORREF color, bool bold) {
+    CHARFORMAT2W format{};
+    format.cbSize = sizeof(format);
+    format.dwMask = CFM_COLOR | CFM_BOLD;
+    format.dwEffects = bold ? CFE_BOLD : 0;
+    format.crTextColor = color;
+    SendMessageW(g.log, EM_SETCHARFORMAT, SCF_SELECTION,
+                 reinterpret_cast<LPARAM>(&format));
+}
+
+void RehighlightLog() {
+    if (!g.log) return;
+
+    const int length = GetWindowTextLengthW(g.log);
+    if (length <= 0) return;
+    std::vector<wchar_t> text(static_cast<size_t>(length) + 1, L'\0');
+    const int copied = GetWindowTextW(g.log, text.data(), length + 1);
+    if (copied <= 0) return;
+
+    DWORD selectionStart = 0;
+    DWORD selectionEnd = 0;
+    SendMessageW(g.log, EM_GETSEL,
+                 reinterpret_cast<WPARAM>(&selectionStart),
+                 reinterpret_cast<LPARAM>(&selectionEnd));
+    const int firstVisible = static_cast<int>(
+        SendMessageW(g.log, EM_GETFIRSTVISIBLELINE, 0, 0));
+
+    SendMessageW(g.log, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(g.log, EM_SETSEL, 0, copied);
+    SetLogSelectionFormat(g.logTheme->text, false);
+
+    const std::wstring_view contents(text.data(), static_cast<size_t>(copied));
+    size_t start = 0;
+    while (start < contents.size()) {
+        const size_t newline = contents.find(L'\n', start);
+        const size_t end = newline == std::wstring_view::npos
+            ? contents.size() : newline + 1;
+        size_t contentEnd = newline == std::wstring_view::npos
+            ? end : newline;
+        if (contentEnd > start && contents[contentEnd - 1] == L'\r')
+            --contentEnd;
+
+        const LogLevel level = ClassifyLogLine(
+            contents.substr(start, contentEnd - start));
+        if (level != LogLevel::Normal) {
+            SendMessageW(g.log, EM_SETSEL, static_cast<WPARAM>(start),
+                         static_cast<LPARAM>(end));
+            SetLogSelectionFormat(LogLevelColor(level),
+                                  level == LogLevel::Error ||
+                                  level == LogLevel::Warning);
+        }
+        start = end;
+    }
+
+    SendMessageW(g.log, EM_SETSEL, copied, copied);
+    SetLogSelectionFormat(g.logTheme->text, false);
+    SendMessageW(g.log, EM_SETSEL,
+                 std::min<DWORD>(selectionStart, static_cast<DWORD>(copied)),
+                 std::min<DWORD>(selectionEnd, static_cast<DWORD>(copied)));
+    const int nowVisible = static_cast<int>(
+        SendMessageW(g.log, EM_GETFIRSTVISIBLELINE, 0, 0));
+    SendMessageW(g.log, WM_SETREDRAW, TRUE, 0);
+    if (nowVisible != firstVisible)
+        SendMessageW(g.log, EM_LINESCROLL, 0, firstVisible - nowVisible);
+    InvalidateRect(g.log, nullptr, FALSE);
+}
+
 void AppendLog(const std::wstring& text) {
     if (!g.log || text.empty()) return;
 
@@ -414,16 +573,59 @@ void AppendLog(const std::wstring& text) {
             SendMessageW(g.log, EM_SETSEL, 0, cut);
             SendMessageW(g.log, EM_REPLACESEL, FALSE,
                          reinterpret_cast<LPARAM>(L""));
+            g.logCurrentLineStart = g.logCurrentLineStart >= static_cast<size_t>(cut)
+                ? g.logCurrentLineStart - static_cast<size_t>(cut) : 0;
             firstVisible = std::max(0, firstVisible - cutLine);
         }
         g.logLength = static_cast<size_t>(GetWindowTextLengthW(g.log));
     }
 
+    const size_t insertionStart = g.logLength;
     SendMessageW(g.log, EM_SETSEL, static_cast<WPARAM>(g.logLength),
                  static_cast<LPARAM>(g.logLength));
+    SetLogSelectionFormat(g.logTheme->text, false);
     SendMessageW(g.log, EM_REPLACESEL, FALSE,
                  reinterpret_cast<LPARAM>(text.c_str()));
     g.logLength += text.size();
+
+    constexpr size_t kMaxLevelPrefixChars = 256;
+    size_t offset = 0;
+    while (offset < text.size()) {
+        const size_t newline = text.find(L'\n', offset);
+        const size_t end = newline == std::wstring::npos
+            ? text.size() : newline + 1;
+        size_t contentEnd = newline == std::wstring::npos ? end : newline;
+        if (contentEnd > offset && text[contentEnd - 1] == L'\r')
+            --contentEnd;
+
+        const size_t contentLength = contentEnd - offset;
+        if (g.logCurrentLinePrefix.size() < kMaxLevelPrefixChars) {
+            const size_t prefixLength = std::min(
+                contentLength,
+                kMaxLevelPrefixChars - g.logCurrentLinePrefix.size());
+            g.logCurrentLinePrefix.append(text, offset, prefixLength);
+        }
+
+        const LogLevel level = ClassifyLogLine(g.logCurrentLinePrefix);
+        if (level != LogLevel::Normal) {
+            SendMessageW(g.log, EM_SETSEL,
+                         static_cast<WPARAM>(g.logCurrentLineStart),
+                         static_cast<LPARAM>(insertionStart + end));
+            SetLogSelectionFormat(LogLevelColor(level),
+                                  level == LogLevel::Error ||
+                                  level == LogLevel::Warning);
+        }
+
+        if (newline != std::wstring::npos) {
+            g.logCurrentLineStart = insertionStart + end;
+            g.logCurrentLinePrefix.clear();
+        }
+        offset = end;
+    }
+
+    SendMessageW(g.log, EM_SETSEL, static_cast<WPARAM>(g.logLength),
+                 static_cast<LPARAM>(g.logLength));
+    SetLogSelectionFormat(g.logTheme->text, false);
 
     // 必须先恢复重绘再滚动：重绘关闭期间 EDIT 的滚动请求不会真正生效，
     // 这是上一版自动滚动失效的原因。
@@ -656,6 +858,8 @@ void ResetLogView() {
         SetWindowTextW(g.log, L"");
         g.logLength = 0;
     }
+    g.logCurrentLineStart = 0;
+    g.logCurrentLinePrefix.clear();
     g.utf8Carry.clear();
     g.logLastCR = false;
     g.logNeedsAlign = false;
@@ -1728,18 +1932,25 @@ void ApplyTheme(bool force) {
     if (force || !g.themeReady || dark != g.dark) {
         g.dark = dark;
         g.theme = dark ? &kDarkTheme : &kLightTheme;
+        g.logTheme = dark ? &kMochaLogTheme : &kLatteLogTheme;
 
         HBRUSH oldBg = g.bgBrush;
         HBRUSH oldPanel = g.panelBrush;
+        HBRUSH oldLog = g.logBrush;
         g.bgBrush = CreateSolidBrush(g.theme->bg);
         g.panelBrush = CreateSolidBrush(g.theme->panel);
+        g.logBrush = CreateSolidBrush(g.logTheme->background);
         if (oldBg) DeleteObject(oldBg);
         if (oldPanel) DeleteObject(oldPanel);
+        if (oldLog) DeleteObject(oldLog);
 
         ApplyAppThemeMode(dark);
         if (g.window) {
             SetDarkTitleBar(g.window, dark);
             SetWindowThemeName(g.log, dark ? L"DarkMode_Explorer" : L"Explorer");
+            SendMessageW(g.log, EM_SETBKGNDCOLOR, 0,
+                         static_cast<LPARAM>(g.logTheme->background));
+            RehighlightLog();
             RedrawWindow(g.window, nullptr, nullptr,
                          RDW_INVALIDATE | RDW_ERASE | RDW_FRAME |
                          RDW_ALLCHILDREN | RDW_UPDATENOW);
@@ -1946,7 +2157,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
             0, 0, 10, 10, hwnd, nullptr, inst, nullptr);
         g.toggle = CreateWindowExW(0, kToggleClass, L"",
             kChild | WS_TABSTOP, 0, 0, 10, 10, hwnd, id(1001), inst, nullptr);
-        g.log = CreateWindowExW(0, L"EDIT", L"",
+        g.log = CreateWindowExW(0, L"RICHEDIT50W", L"",
             kChild | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL |
             WS_VSCROLL | ES_NOHIDESEL,
             0, 0, 10, 10, hwnd, nullptr, inst, nullptr);
@@ -1958,7 +2169,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
             kChild | SS_LEFT | SS_CENTERIMAGE | SS_NOTIFY | SS_NOPREFIX,
             0, 0, 10, 10, hwnd, id(1005), inst, nullptr);
 
-        // EDIT 默认只容纳约 3 万字符，超出后 EM_REPLACESEL 静默失败，日志"停更"。
+        // RichEdit 默认文本上限较低，显式提高以容纳较长日志。
         SendMessageW(g.log, EM_SETLIMITTEXT, 1000000, 0);
         SendMessageW(g.log, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
                      MAKELPARAM(S(4), S(4)));
@@ -2023,10 +2234,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
         HDC dc = reinterpret_cast<HDC>(wParam);
         HWND control = reinterpret_cast<HWND>(lParam);
         const Theme& t = *g.theme;
-        if (control == g.log) {  // 只读 EDIT 也会发 WM_CTLCOLORSTATIC
-            SetTextColor(dc, t.logText);
-            SetBkColor(dc, t.panel);
-            return reinterpret_cast<LRESULT>(g.panelBrush);
+        if (control == g.log) {  // 只读 RichEdit 也会发 WM_CTLCOLORSTATIC
+            SetTextColor(dc, g.logTheme->text);
+            SetBkColor(dc, g.logTheme->background);
+            return reinterpret_cast<LRESULT>(g.logBrush);
         }
         COLORREF color = t.text;
         if (control == g.status) color = StatusColor();
@@ -2064,6 +2275,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
         case 1003:
             SetWindowTextW(g.log, L"");
             g.logLength = 0;
+            g.logCurrentLineStart = 0;
+            g.logCurrentLinePrefix.clear();
             return 0;
         case 1004:
         case 1005:
@@ -2173,6 +2386,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
         if (g.fontLog) { DeleteObject(g.fontLog); g.fontLog = nullptr; }
         if (g.bgBrush) { DeleteObject(g.bgBrush); g.bgBrush = nullptr; }
         if (g.panelBrush) { DeleteObject(g.panelBrush); g.panelBrush = nullptr; }
+        if (g.logBrush) { DeleteObject(g.logBrush); g.logBrush = nullptr; }
         PostQuitMessage(0);
         return 0;
     }
@@ -2220,6 +2434,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     }
 
     if (!LoadConfig()) return 1;
+
+    g.richEditModule = LoadSystemLibrary(L"Msftedit.dll");
+    if (!g.richEditModule) {
+        ShowError(L"Could not load Msftedit.dll.");
+        if (instanceMutex) CloseHandle(instanceMutex);
+        return 1;
+    }
 
     g.instance = instance;
     g.taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
@@ -2273,6 +2494,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
+    if (g.richEditModule) FreeLibrary(g.richEditModule);
     if (instanceMutex) CloseHandle(instanceMutex);
     return static_cast<int>(message.wParam);
 }
