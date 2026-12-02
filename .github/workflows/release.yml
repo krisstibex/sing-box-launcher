@@ -1,6 +1,9 @@
 name: Build and release
 
 on:
+  push:
+    paths:
+      - 'src/main.cpp'
   workflow_dispatch:
 
 permissions:
