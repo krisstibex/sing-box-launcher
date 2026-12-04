@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cctype>
 #include <cstdint>
 #include <cstring>
 #include <cwchar>
@@ -29,6 +30,7 @@ namespace fs = std::filesystem;
 
 namespace {
 constexpr wchar_t kWindowClass[] = L"sing-box.Launcher.Window";
+constexpr wchar_t kLogFontPickerClass[] = L"sing-box.Launcher.LogFontPicker";
 constexpr wchar_t kToggleClass[] = L"sing-box.Launcher.Toggle";  // 开关控件
 constexpr wchar_t kButtonClass[] = L"sing-box.Launcher.Button";  // 按钮控件
 constexpr UINT kTrayMessage = WM_APP + 1;
@@ -59,6 +61,7 @@ struct Config {
 
     std::wstring logFile = L"sing-box.log";  // 为空表示不写日志文件
     bool autoScroll = true;
+    std::wstring logFont;
 
     bool exitOnClose = true;
     bool minimizeToTray = true;
@@ -107,6 +110,7 @@ struct App {
     HWND toggle = nullptr;
     HWND log = nullptr;
     HWND clearButton = nullptr;
+    HWND logFontButton = nullptr;
     HWND autoScrollSwitch = nullptr;
     HWND autoScrollLabel = nullptr;
 
@@ -198,6 +202,19 @@ std::wstring Utf8ToWide(const std::string& value) {
     std::wstring result(static_cast<size_t>(needed), L'\0');
     MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
         static_cast<int>(value.size()), result.data(), needed);
+    return result;
+}
+
+std::string WideToUtf8(const std::wstring& value) {
+    if (value.empty()) return {};
+    const int needed = WideCharToMultiByte(
+        CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),
+        static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) throw std::runtime_error("Could not encode text as UTF-8");
+    std::string result(static_cast<size_t>(needed), '\0');
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),
+            static_cast<int>(value.size()), result.data(), needed, nullptr, nullptr) <= 0)
+        throw std::runtime_error("Could not encode text as UTF-8");
     return result;
 }
 
@@ -300,6 +317,9 @@ constexpr char kDefaultConfig[] = R"JSON({
     // Keep the log view scrolled to the newest line.
     "auto_scroll": true,
 
+    // Font family used by the log viewer.
+    "log_font": "",
+
     // true: closing stops sing-box and exits; false: closing only hides to tray.
     "exit_on_close": true,
 
@@ -339,6 +359,7 @@ std::string MigrateLegacyConfig(const json& old) {
     out["log_file"] = logging.value("enabled", true)
         ? logging.value("file", "sing-box.log") : std::string();
     out["auto_scroll"] = logging.value("auto_scroll", true);
+    out["log_font"] = old.value("log_font", "");
     out["exit_on_close"] = true;
     out["minimize_to_tray"] = launcher.value("minimize_to_tray", true);
     out["stop_on_exit"] = launcher.value("stop_on_exit", true);
@@ -394,6 +415,7 @@ bool LoadConfig() {
         config.logFile = JsonString(root, "log_file", "sing-box.log");
         config.loggingEnabled = !config.logFile.empty();
         config.autoScroll = root.value("auto_scroll", true);
+        config.logFont = JsonString(root, "log_font", "");
         config.exitOnClose = root.value("exit_on_close", true);
         config.minimizeToTray = root.value("minimize_to_tray", true);
         config.stopOnExit = root.value("stop_on_exit", true);
@@ -503,9 +525,11 @@ COLORREF LogLevelColor(LogLevel level) {
 void SetLogSelectionFormat(COLORREF color, bool bold) {
     CHARFORMAT2W format{};
     format.cbSize = sizeof(format);
-    format.dwMask = CFM_COLOR | CFM_BOLD;
+    format.dwMask = CFM_COLOR | CFM_BOLD | CFM_FACE;
     format.dwEffects = bold ? CFE_BOLD : 0;
     format.crTextColor = color;
+    wcscpy_s(format.szFaceName,
+             g.monoFamily.substr(0, LF_FACESIZE - 1).c_str());
     SendMessageW(g.log, EM_SETCHARFORMAT, SCF_SELECTION,
                  reinterpret_cast<LPARAM>(&format));
 }
@@ -1904,6 +1928,329 @@ void LoadEmbeddedFonts(HINSTANCE instance) {
     if (mono) g.monoFamily = mono->family;
 }
 
+BOOL CALLBACK CollectInstalledFont(const LOGFONTW* font, const TEXTMETRICW*,
+                                   DWORD, LPARAM param) {
+    const std::wstring family = font->lfFaceName;
+    if (family.empty() || family.front() == L'@') return TRUE;
+
+    auto& families = *reinterpret_cast<std::vector<std::wstring>*>(param);
+    if (std::none_of(families.begin(), families.end(), [&](const auto& existing) {
+            return _wcsicmp(existing.c_str(), family.c_str()) == 0;
+        }))
+        families.push_back(family);
+    return TRUE;
+}
+
+std::vector<std::wstring> EnumerateInstalledFonts() {
+    std::vector<std::wstring> families;
+    HDC dc = GetDC(nullptr);
+    if (!dc) throw std::runtime_error("Could not access the display device");
+
+    LOGFONTW filter{};
+    filter.lfCharSet = DEFAULT_CHARSET;
+    const int result = EnumFontFamiliesExW(
+        dc, &filter, CollectInstalledFont,
+        reinterpret_cast<LPARAM>(&families), 0);
+    ReleaseDC(nullptr, dc);
+    if (result == 0) throw std::runtime_error("Could not enumerate installed fonts");
+
+    std::sort(families.begin(), families.end(), [](const auto& left, const auto& right) {
+        return _wcsicmp(left.c_str(), right.c_str()) < 0;
+    });
+    return families;
+}
+
+size_t SkipJsonTrivia(const std::string& text, size_t position) {
+    while (position < text.size()) {
+        if (std::isspace(static_cast<unsigned char>(text[position]))) {
+            ++position;
+        } else if (text.compare(position, 2, "//") == 0) {
+            const size_t end = text.find_first_of("\r\n", position + 2);
+            position = end == std::string::npos ? text.size() : end;
+        } else if (text.compare(position, 2, "/*") == 0) {
+            const size_t end = text.find("*/", position + 2);
+            if (end == std::string::npos)
+                throw std::runtime_error("Unterminated comment in launcher.json");
+            position = end + 2;
+        } else {
+            break;
+        }
+    }
+    return position;
+}
+
+size_t EndJsonString(const std::string& text, size_t position) {
+    if (position >= text.size() || text[position] != '"')
+        throw std::runtime_error("Expected a JSON string in launcher.json");
+    for (size_t i = position + 1; i < text.size(); ++i) {
+        if (text[i] == '\\') {
+            ++i;
+        } else if (text[i] == '"') {
+            return i + 1;
+        }
+    }
+    throw std::runtime_error("Unterminated string in launcher.json");
+}
+
+size_t EndJsonValue(const std::string& text, size_t position) {
+    if (position >= text.size())
+        throw std::runtime_error("Missing value in launcher.json");
+    if (text[position] == '"') return EndJsonString(text, position);
+
+    if (text[position] == '{' || text[position] == '[') {
+        std::vector<char> closers;
+        for (size_t i = position; i < text.size();) {
+            if (text.compare(i, 2, "//") == 0) {
+                const size_t end = text.find_first_of("\r\n", i + 2);
+                i = end == std::string::npos ? text.size() : end;
+            } else if (text.compare(i, 2, "/*") == 0) {
+                const size_t end = text.find("*/", i + 2);
+                if (end == std::string::npos)
+                    throw std::runtime_error("Unterminated comment in launcher.json");
+                i = end + 2;
+            } else if (text[i] == '"') {
+                i = EndJsonString(text, i);
+            } else if (text[i] == '{' || text[i] == '[') {
+                closers.push_back(text[i] == '{' ? '}' : ']');
+                ++i;
+            } else if (text[i] == '}' || text[i] == ']') {
+                if (closers.empty() || closers.back() != text[i])
+                    throw std::runtime_error("Mismatched JSON delimiters in launcher.json");
+                closers.pop_back();
+                ++i;
+                if (closers.empty()) return i;
+            } else {
+                ++i;
+            }
+        }
+        throw std::runtime_error("Unterminated JSON value in launcher.json");
+    }
+
+    size_t i = position;
+    while (i < text.size()) {
+        if (text[i] == ',' || text[i] == '}') return i;
+        if (text.compare(i, 2, "//") == 0) {
+            const size_t end = text.find_first_of("\r\n", i + 2);
+            i = end == std::string::npos ? text.size() : end;
+        } else if (text.compare(i, 2, "/*") == 0) {
+            const size_t end = text.find("*/", i + 2);
+            if (end == std::string::npos)
+                throw std::runtime_error("Unterminated comment in launcher.json");
+            i = end + 2;
+        } else {
+            ++i;
+        }
+    }
+    return i;
+}
+
+struct JsonPropertyLocation {
+    size_t valueStart = 0;
+    size_t valueEnd = 0;
+    size_t objectEnd = 0;
+    bool found = false;
+    bool empty = true;
+};
+
+JsonPropertyLocation FindTopLevelJsonProperty(const std::string& text,
+                                              const std::string& wanted) {
+    JsonPropertyLocation location;
+    const size_t contentStart = text.compare(0, 3, "\xEF\xBB\xBF") == 0 ? 3 : 0;
+    size_t position = SkipJsonTrivia(text, contentStart);
+    if (position >= text.size() || text[position] != '{')
+        throw std::runtime_error("launcher.json must contain a JSON object");
+    ++position;
+
+    for (;;) {
+        position = SkipJsonTrivia(text, position);
+        if (position >= text.size())
+            throw std::runtime_error("Unterminated object in launcher.json");
+        if (text[position] == '}') {
+            location.objectEnd = position;
+            return location;
+        }
+
+        location.empty = false;
+        const size_t keyStart = position;
+        const size_t keyEnd = EndJsonString(text, keyStart);
+        const json key = json::parse(text.substr(keyStart, keyEnd - keyStart));
+        position = SkipJsonTrivia(text, keyEnd);
+        if (position >= text.size() || text[position] != ':')
+            throw std::runtime_error("Expected ':' in launcher.json");
+
+        const size_t valueStart = SkipJsonTrivia(text, position + 1);
+        const size_t valueEnd = EndJsonValue(text, valueStart);
+        if (key.is_string() && key.get<std::string>() == wanted) {
+            location.valueStart = valueStart;
+            location.valueEnd = valueEnd;
+            location.found = true;
+            return location;
+        }
+
+        position = SkipJsonTrivia(text, valueEnd);
+        if (position < text.size() && text[position] == ',') {
+            ++position;
+        } else if (position < text.size() && text[position] == '}') {
+            location.objectEnd = position;
+            return location;
+        } else {
+            throw std::runtime_error("Expected ',' or '}' in launcher.json");
+        }
+    }
+}
+
+bool ApplySavedLogFont() {
+    if (g.config.logFont.empty()) return true;
+    try {
+        const auto installed = EnumerateInstalledFonts();
+        const auto match = std::find_if(installed.begin(), installed.end(),
+            [&](const auto& candidate) {
+                return _wcsicmp(candidate.c_str(), g.config.logFont.c_str()) == 0;
+            });
+        if (match == installed.end()) {
+            if (_wcsicmp(g.monoFamily.c_str(), g.config.logFont.c_str()) != 0) {
+                g.startupNotice += L"[Launcher] Saved log font is not installed; using the default font.\r\n";
+                return true;
+            }
+        } else {
+            g.monoFamily = *match;
+        }
+        return true;
+    } catch (const std::exception& error) {
+        ShowError(L"Could not load the saved log font:\r\n" +
+                  Utf8ToWide(error.what()));
+        return false;
+    }
+}
+
+bool WriteExistingConfig(const fs::path& path, const std::string& contents,
+                         bool& modified, DWORD& error) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        error = GetLastError();
+        return false;
+    }
+
+    LARGE_INTEGER start{};
+    if (!SetFilePointerEx(file, start, nullptr, FILE_BEGIN)) {
+        error = GetLastError();
+        CloseHandle(file);
+        return false;
+    }
+
+    size_t offset = 0;
+    while (offset < contents.size()) {
+        const DWORD chunk = static_cast<DWORD>(
+            std::min<size_t>(contents.size() - offset, MAXDWORD));
+        DWORD written = 0;
+        if (!WriteFile(file, contents.data() + offset, chunk, &written, nullptr)) {
+            error = GetLastError();
+            modified = modified || written > 0;
+            CloseHandle(file);
+            return false;
+        }
+        if (written == 0) {
+            error = ERROR_WRITE_FAULT;
+            CloseHandle(file);
+            return false;
+        }
+        offset += written;
+        modified = true;
+    }
+
+    if (!SetEndOfFile(file)) {
+        error = GetLastError();
+        CloseHandle(file);
+        return false;
+    }
+    modified = true;
+    if (!FlushFileBuffers(file)) {
+        error = GetLastError();
+        CloseHandle(file);
+        return false;
+    }
+    CloseHandle(file);
+    return true;
+}
+
+bool SaveLogFontSetting(const std::wstring& family) {
+    const fs::path path = g.baseDirectory / L"launcher.json";
+    const fs::path temporaryPath = fs::path(path.wstring() + L".tmp");
+    try {
+        std::ifstream stream(path, std::ios::binary);
+        if (!stream) throw std::runtime_error("Could not open launcher.json");
+        std::string text{std::istreambuf_iterator<char>(stream),
+                         std::istreambuf_iterator<char>()};
+        std::string parseText = text;
+        if (parseText.size() >= 3 && parseText.compare(0, 3, "\xEF\xBB\xBF") == 0)
+            parseText.erase(0, 3);
+        const json root = json::parse(parseText, nullptr, true, true);
+        if (!root.is_object())
+            throw std::runtime_error("launcher.json must contain a JSON object");
+
+        const std::string originalText = text;
+        const JsonPropertyLocation property =
+            FindTopLevelJsonProperty(text, "log_font");
+        const std::string value = json(WideToUtf8(family)).dump();
+        if (property.found) {
+            text.replace(property.valueStart, property.valueEnd - property.valueStart, value);
+        } else {
+            const std::string newline = text.find("\r\n") != std::string::npos
+                ? "\r\n" : "\n";
+            const std::string member = property.empty
+                ? newline + "    \"log_font\": " + value + newline
+                : "," + newline + "    \"log_font\": " + value + newline;
+            text.insert(property.objectEnd, member);
+        }
+
+        if (!WriteTextFile(temporaryPath, text))
+            throw std::runtime_error("Could not write temporary configuration");
+        if (!MoveFileExW(temporaryPath.c_str(), path.c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            const DWORD replaceError = GetLastError();
+            if (replaceError == ERROR_ACCESS_DENIED) {
+                bool modified = false;
+                DWORD writeError = ERROR_SUCCESS;
+                if (WriteExistingConfig(path, text, modified, writeError)) {
+                    DeleteFileW(temporaryPath.c_str());
+                    g.config.logFont = family;
+                    return true;
+                }
+
+                DWORD restoreError = ERROR_SUCCESS;
+                const bool restored = !modified ||
+                    WriteExistingConfig(path, originalText, modified, restoreError);
+                DeleteFileW(temporaryPath.c_str());
+
+                std::string detail =
+                    "Could not replace launcher.json (Windows error " +
+                    std::to_string(replaceError) +
+                    "); direct update failed (Windows error " +
+                    std::to_string(writeError) + ")";
+                if (writeError == ERROR_ACCESS_DENIED)
+                    detail += "; launcher.json or its folder is not writable";
+                if (modified)
+                    detail += restored ? "; original config restored"
+                                       : "; restoring the original config also failed (Windows error " +
+                                             std::to_string(restoreError) + ")";
+                throw std::runtime_error(detail);
+            }
+
+            DeleteFileW(temporaryPath.c_str());
+            throw std::runtime_error("Could not replace launcher.json (Windows error " +
+                                     std::to_string(replaceError) + ")");
+        }
+        g.config.logFont = family;
+        return true;
+    } catch (const std::exception& error) {
+        ShowError(L"Could not save log font to launcher.json:\r\n" +
+                  Utf8ToWide(error.what()));
+        return false;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 托盘
 // ---------------------------------------------------------------------------
@@ -2133,11 +2480,217 @@ void ApplyFonts() {
     set(g.status, g.fontBody);
     set(g.autoScrollLabel, g.fontBody);
     set(g.log, g.fontLog);
+    if (g.log) {
+        CHARFORMAT2W format{};
+        format.cbSize = sizeof(format);
+        format.dwMask = CFM_FACE;
+        wcscpy_s(format.szFaceName,
+                 g.monoFamily.substr(0, LF_FACESIZE - 1).c_str());
+        SendMessageW(g.log, EM_SETCHARFORMAT, SCF_ALL,
+                     reinterpret_cast<LPARAM>(&format));
+    }
     if (g.clearButton) InvalidateRect(g.clearButton, nullptr, FALSE);
+    if (g.logFontButton) InvalidateRect(g.logFontButton, nullptr, FALSE);
 
     if (oldTitle) DeleteObject(oldTitle);
     if (oldBody) DeleteObject(oldBody);
     if (oldLog) DeleteObject(oldLog);
+}
+
+struct LogFontPickerState {
+    std::vector<std::wstring> families;
+    HWND familyCombo = nullptr;
+    std::wstring selected;
+    int dpi = 96;
+    bool done = false;
+    bool accepted = false;
+};
+
+LRESULT CALLBACK LogFontPickerProc(HWND hwnd, UINT message,
+                                   WPARAM wParam, LPARAM lParam) {
+    auto* state = reinterpret_cast<LogFontPickerState*>(
+        GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+
+    if (message == WM_NCCREATE) {
+        const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA,
+            reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+        return TRUE;
+    }
+
+    switch (message) {
+    case WM_CREATE: {
+        const int scale = state->dpi;
+        auto d = [scale](int value) { return MulDiv(value, scale, 96); };
+        auto child = [&](const wchar_t* type, const wchar_t* text, DWORD style,
+                         int x, int y, int width, int height, int id) {
+            HWND control = CreateWindowExW(0, type, text,
+                WS_CHILD | WS_VISIBLE | style, d(x), d(y), d(width), d(height),
+                hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+                g.instance, nullptr);
+            if (control) SendMessageW(control, WM_SETFONT,
+                reinterpret_cast<WPARAM>(g.fontBody), TRUE);
+            return control;
+        };
+
+        child(L"STATIC", L"Font family (each name is shown in its font):",
+              SS_LEFT, 16, 12, 350, 20, 10);
+        state->familyCombo = child(L"COMBOBOX", L"",
+            CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS |
+                WS_VSCROLL | WS_TABSTOP,
+            16, 34, 340, 180, 11);
+        HWND ok = child(L"BUTTON", L"OK", WS_TABSTOP | BS_DEFPUSHBUTTON,
+                        204, 92, 72, 28, 1);
+        HWND cancel = child(L"BUTTON", L"Cancel", WS_TABSTOP | BS_PUSHBUTTON,
+                            284, 92, 72, 28, 2);
+        if (!state->familyCombo || !ok || !cancel) return -1;
+
+        const int itemHeight = d(24);
+        SendMessageW(state->familyCombo, CB_SETITEMHEIGHT, 0, itemHeight);
+        SendMessageW(state->familyCombo, CB_SETITEMHEIGHT,
+                     static_cast<WPARAM>(-1), itemHeight);
+        LRESULT initial = 0;
+        for (size_t i = 0; i < state->families.size(); ++i) {
+            SendMessageW(state->familyCombo, CB_ADDSTRING, 0,
+                         reinterpret_cast<LPARAM>(state->families[i].c_str()));
+            if (_wcsicmp(state->families[i].c_str(), state->selected.c_str()) == 0)
+                initial = static_cast<LRESULT>(i);
+        }
+        SendMessageW(state->familyCombo, CB_SETCURSEL, initial, 0);
+        SetFocus(state->familyCombo);
+        return 0;
+    }
+
+    case WM_COMMAND:
+        if (LOWORD(wParam) == 1) {
+            const LRESULT selection = SendMessageW(state->familyCombo, CB_GETCURSEL, 0, 0);
+            if (selection != CB_ERR) {
+                state->selected = state->families[static_cast<size_t>(selection)];
+                state->accepted = true;
+                DestroyWindow(hwnd);
+            }
+            return 0;
+        }
+        if (LOWORD(wParam) == 2) {
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        break;
+
+    case WM_DRAWITEM: {
+        const auto* item = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
+        if (!item || item->CtlID != 11) break;
+        if (item->itemID >= state->families.size()) return TRUE;
+
+        const bool highlighted = (item->itemState & ODS_SELECTED) != 0 &&
+            (item->itemState & ODS_COMBOBOXEDIT) == 0;
+        FillRect(item->hDC, &item->rcItem,
+                 GetSysColorBrush(highlighted ? COLOR_HIGHLIGHT : COLOR_WINDOW));
+        SetBkMode(item->hDC, TRANSPARENT);
+        SetTextColor(item->hDC,
+            GetSysColor(highlighted ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT));
+        HFONT font = MakeFont(state->families[item->itemID], 100, FW_NORMAL);
+        HGDIOBJ oldFont = font ? SelectObject(item->hDC, font) : nullptr;
+        RECT textRect = item->rcItem;
+        textRect.left += MulDiv(6, state->dpi, 96);
+        DrawTextW(item->hDC, state->families[item->itemID].c_str(), -1,
+                  &textRect, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX |
+                                 DT_END_ELLIPSIS);
+        if (oldFont) SelectObject(item->hDC, oldFont);
+        if (font) DeleteObject(font);
+        if (item->itemState & ODS_FOCUS)
+            DrawFocusRect(item->hDC, &item->rcItem);
+        return TRUE;
+    }
+
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+
+    case WM_DESTROY:
+        state->done = true;
+        return 0;
+    }
+
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+bool ShowLogFontPicker(HWND owner, std::wstring& selected) {
+    LogFontPickerState state;
+    try {
+        state.families = EnumerateInstalledFonts();
+    } catch (const std::exception& error) {
+        ShowError(L"Could not list installed fonts:\r\n" + Utf8ToWide(error.what()));
+        return false;
+    }
+    if (state.families.empty()) {
+        ShowError(L"No installed fonts are available.");
+        return false;
+    }
+    if (std::none_of(state.families.begin(), state.families.end(), [](const auto& family) {
+            return _wcsicmp(family.c_str(), g.monoFamily.c_str()) == 0;
+        }))
+        state.families.push_back(g.monoFamily);
+    state.selected = g.monoFamily;
+    state.dpi = g.dpi;
+
+    WNDCLASSW pickerClass{};
+    pickerClass.lpfnWndProc = LogFontPickerProc;
+    pickerClass.hInstance = g.instance;
+    pickerClass.lpszClassName = kLogFontPickerClass;
+    pickerClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    pickerClass.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+    SetLastError(0);
+    if (!RegisterClassW(&pickerClass) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        ShowError(L"Could not register the log font picker window.");
+        return false;
+    }
+
+    HWND dialog = CreateWindowExW(
+        WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
+        kLogFontPickerClass, L"Log font",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        CW_USEDEFAULT, CW_USEDEFAULT, S(390), S(150),
+        owner, nullptr, g.instance, &state);
+    if (!dialog) {
+        ShowError(L"Could not create the log font picker window.");
+        return false;
+    }
+
+    RECT ownerRect{};
+    GetWindowRect(owner, &ownerRect);
+    RECT dialogRect{};
+    GetWindowRect(dialog, &dialogRect);
+    SetWindowPos(dialog, HWND_TOP,
+        ownerRect.left + ((ownerRect.right - ownerRect.left) -
+                          (dialogRect.right - dialogRect.left)) / 2,
+        ownerRect.top + ((ownerRect.bottom - ownerRect.top) -
+                         (dialogRect.bottom - dialogRect.top)) / 2,
+        0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+
+    EnableWindow(owner, FALSE);
+    ShowWindow(dialog, SW_SHOW);
+    SetForegroundWindow(dialog);
+
+    MSG message{};
+    while (!state.done) {
+        const BOOL result = GetMessageW(&message, nullptr, 0, 0);
+        if (result <= 0) {
+            if (result == 0) PostQuitMessage(static_cast<int>(message.wParam));
+            else ShowError(L"Could not process the log font picker window.");
+            if (IsWindow(dialog)) DestroyWindow(dialog);
+            break;
+        }
+        if (!IsDialogMessageW(dialog, &message)) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+
+    EnableWindow(owner, TRUE);
+    SetForegroundWindow(owner);
+    if (state.accepted) selected = std::move(state.selected);
+    return state.accepted;
 }
 
 COLORREF StatusColor() {
@@ -2193,7 +2746,7 @@ void LayoutControls(HWND hwnd) {
         InvalidateRect(hwnd, nullptr, FALSE);
     }
 
-    HDWP dwp = BeginDeferWindowPos(7);
+    HDWP dwp = BeginDeferWindowPos(8);
     auto place = [&](HWND control, int x, int y, int w, int h) {
         if (control && dwp)
             dwp = DeferWindowPos(dwp, control, nullptr, x, y, std::max(1, w), std::max(1, h),
@@ -2207,9 +2760,12 @@ void LayoutControls(HWND hwnd) {
           (panel.right - panel.left) - 2 * pad, (panel.bottom - panel.top) - 2 * pad);
 
     const int clearWidth = S(104);
+    const int fontButtonWidth = S(82);
     const int switchWidth = S(44), switchHeight = S(24);
-    const int switchX = margin + clearWidth + S(20);
+    const int fontButtonX = margin + clearWidth + S(10);
+    const int switchX = fontButtonX + fontButtonWidth + S(20);
     place(g.clearButton, margin, rowTop, clearWidth, rowHeight);
+    place(g.logFontButton, fontButtonX, rowTop, fontButtonWidth, rowHeight);
     place(g.autoScrollSwitch, switchX, rowTop + (rowHeight - switchHeight) / 2,
           switchWidth, switchHeight);
     place(g.autoScrollLabel, switchX + switchWidth + S(10), rowTop, S(140), rowHeight);
@@ -2306,6 +2862,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
             0, 0, 10, 10, hwnd, nullptr, inst, nullptr);
         g.clearButton = CreateWindowExW(0, kButtonClass, L"Clear logs",
             kChild | WS_TABSTOP, 0, 0, 10, 10, hwnd, id(1003), inst, nullptr);
+        g.logFontButton = CreateWindowExW(0, kButtonClass, L"Log font...",
+            kChild | WS_TABSTOP, 0, 0, 10, 10, hwnd, id(1006), inst, nullptr);
         g.autoScrollSwitch = CreateWindowExW(0, kToggleClass, L"",
             kChild | WS_TABSTOP, 0, 0, 10, 10, hwnd, id(1004), inst, nullptr);
         g.autoScrollLabel = CreateWindowExW(0, L"STATIC", L"Auto-scroll",
@@ -2431,6 +2989,18 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
         case 1005:
             ToggleAutoScroll();
             return 0;
+        case 1006: {
+            std::wstring selected;
+            if (ShowLogFontPicker(hwnd, selected)) {
+                if (selected != g.monoFamily) {
+                    g.monoFamily = selected;
+                    ApplyFonts();
+                }
+                if (selected != g.config.logFont)
+                    SaveLogFontSetting(selected);
+            }
+            return 0;
+        }
         case kMenuShow:
             ShowFromTray();
             return 0;
@@ -2636,6 +3206,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int showCo
     g.instance = instance;
     g.taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     LoadEmbeddedFonts(instance);   // 装入 resources/ 里编译进 exe 的字体
+    if (!ApplySavedLogFont()) return 1;
     g.dpi = QueryDpi(nullptr);     // 先用系统 DPI 估算初始窗口大小
 
     INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES};
