@@ -59,7 +59,7 @@ struct Config {
     bool showConsole = false;
     bool runAsAdmin = true;
 
-    std::wstring logFile = L"sing-box.log";  // 为空表示不写日志文件
+    std::wstring logFile;  // 为空表示不写日志文件（与自动生成的 launcher.json 保持一致）
     bool autoScroll = true;
     std::wstring logFont;
 
@@ -68,7 +68,7 @@ struct Config {
     bool stopOnExit = true;
     DWORD stopTimeoutMs = 5000;              // 0 = 立即强制结束
 
-    bool loggingEnabled = true;              // 由 logFile 是否为空推导
+    bool loggingEnabled = false;             // 由 logFile 是否为空推导
 };
 
 // 配色。浅色/深色各一套，窗口、控件、日志框都从这里取色。
@@ -169,6 +169,7 @@ struct App {
     int ansiState = 0;  // StripAnsi 的状态机：0 正常 / 1 刚读到 ESC / 2 在 CSI 序列内
     bool logNeedsAlign = false;
     bool logLastCR = false;
+    int logFileAnsiState = 0;  // 写日志文件时去掉转义码用的状态机（与界面显示的状态互相独立）
     size_t logLength = 0;
     size_t logCurrentLineStart = 0;
     std::wstring logCurrentLinePrefix;
@@ -182,26 +183,47 @@ void UpdateUI();
 void UpdateTrayIcon();
 void AddTrayIcon();
 void RemoveTrayIcon();
+void AppendLog(const std::wstring& text);
+
+// 把一小段字节转成 UTF-16：优先按 UTF-8，不合法时退回系统代码页。
+std::wstring DecodeChunk(const char* data, int size) {
+    const int needed = MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, data, size, nullptr, 0);
+    if (needed > 0) {
+        std::wstring result(static_cast<size_t>(needed), L'\0');
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, data, size,
+                            result.data(), needed);
+        return result;
+    }
+    const int fallback = MultiByteToWideChar(CP_ACP, 0, data, size, nullptr, 0);
+    if (fallback <= 0) return L"?";
+    std::wstring result(static_cast<size_t>(fallback), L'\0');
+    MultiByteToWideChar(CP_ACP, 0, data, size, result.data(), fallback);
+    return result;
+}
 
 std::wstring Utf8ToWide(const std::string& value) {
     if (value.empty()) return {};
     const int needed = MultiByteToWideChar(
         CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
         static_cast<int>(value.size()), nullptr, 0);
-    if (needed <= 0) {
-        // Log output may contain arbitrary bytes. Replace invalid sequences.
-        const int fallback = MultiByteToWideChar(
-            CP_ACP, 0, value.data(), static_cast<int>(value.size()),
-            nullptr, 0);
-        if (fallback <= 0) return L"[unconvertible log data]";
-        std::wstring result(static_cast<size_t>(fallback), L'\0');
-        MultiByteToWideChar(CP_ACP, 0, value.data(),
-            static_cast<int>(value.size()), result.data(), fallback);
+    if (needed > 0) {
+        std::wstring result(static_cast<size_t>(needed), L'\0');
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
+            static_cast<int>(value.size()), result.data(), needed);
         return result;
     }
-    std::wstring result(static_cast<size_t>(needed), L'\0');
-    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
-        static_cast<int>(value.size()), result.data(), needed);
+
+    // 日志里可能混入非 UTF-8 字节。按行分别解码：只有真正有问题的那一行
+    // 才退回系统代码页，其余行保持正常（否则一个坏字节会让整块输出乱码）。
+    std::wstring result;
+    size_t start = 0;
+    while (start < value.size()) {
+        size_t end = value.find('\n', start);
+        end = end == std::string::npos ? value.size() : end + 1;
+        result += DecodeChunk(value.data() + start, static_cast<int>(end - start));
+        start = end;
+    }
     return result;
 }
 
@@ -239,9 +261,19 @@ std::wstring NormalizeNewlines(const std::wstring& in) {
     return out;
 }
 
+// 读取配置项。类型不对时报出具体是哪个键，而不是 nlohmann 的内部错误信息。
+template <typename T>
+T ConfigValue(const json& object, const char* key, const T& fallback) {
+    try {
+        return object.value(key, fallback);
+    } catch (const json::exception&) {
+        throw std::runtime_error(std::string("\"") + key + "\" has the wrong type");
+    }
+}
+
 std::wstring JsonString(const json& object, const char* key,
                         const std::string& fallback) {
-    return Utf8ToWide(object.value(key, fallback));
+    return Utf8ToWide(ConfigValue<std::string>(object, key, fallback));
 }
 
 std::wstring QuoteArgument(const std::wstring& arg) {
@@ -285,6 +317,14 @@ fs::path ResolvePath(const std::wstring& value) {
 }
 
 void ShowError(const std::wstring& message) {
+    // 同时记入日志框：对话框关掉后，失败原因仍然能在日志里找到。
+    if (g.log) {
+        std::wstring line = message;
+        for (size_t p; (p = line.find(L"\r\n")) != std::wstring::npos;)
+            line.replace(p, 2, L" ");
+        AppendLog(std::wstring(L"[") + L"Launcher" + L"] " + line + L"\r\n");
+    }
+
     // 窗口隐藏到托盘时不能把它当 owner，否则对话框可能躲在后面。
     HWND owner = (g.window && IsWindowVisible(g.window) && !IsIconic(g.window))
         ? g.window : nullptr;
@@ -410,17 +450,17 @@ bool LoadConfig() {
         Config config;  // 以默认值为起点，缺失的键保持默认
         config.executable = JsonString(root, "executable", "sing-box.exe");
         config.workingDirectory = JsonString(root, "working_directory", ".");
-        config.showConsole = root.value("show_console", false);
-        config.runAsAdmin = root.value("run_as_admin", true);
-        config.logFile = JsonString(root, "log_file", "sing-box.log");
+        config.showConsole = ConfigValue<bool>(root, "show_console", false);
+        config.runAsAdmin = ConfigValue<bool>(root, "run_as_admin", true);
+        config.logFile = JsonString(root, "log_file", "");
         config.loggingEnabled = !config.logFile.empty();
-        config.autoScroll = root.value("auto_scroll", true);
+        config.autoScroll = ConfigValue<bool>(root, "auto_scroll", true);
         config.logFont = JsonString(root, "log_font", "");
-        config.exitOnClose = root.value("exit_on_close", true);
-        config.minimizeToTray = root.value("minimize_to_tray", true);
-        config.stopOnExit = root.value("stop_on_exit", true);
-        config.stopTimeoutMs = static_cast<DWORD>(
-            std::clamp<long long>(root.value("stop_timeout_ms", 5000LL), 0, 600000));
+        config.exitOnClose = ConfigValue<bool>(root, "exit_on_close", true);
+        config.minimizeToTray = ConfigValue<bool>(root, "minimize_to_tray", true);
+        config.stopOnExit = ConfigValue<bool>(root, "stop_on_exit", true);
+        config.stopTimeoutMs = static_cast<DWORD>(std::clamp<long long>(
+            ConfigValue<long long>(root, "stop_timeout_ms", 5000LL), 0, 600000));
 
         if (root.contains("arguments")) {
             const json& args = root.at("arguments");
@@ -443,7 +483,8 @@ bool LoadConfig() {
         g.autoScroll = g.config.autoScroll;
         return true;
     } catch (const std::exception& error) {
-        ShowError(L"Invalid launcher.json:\r\n" + path.wstring() +
+        ShowError(std::wstring(L"Invalid launcher.json:") +
+                  L"\r\n" + path.wstring() +
                   L"\r\n\r\n" + Utf8ToWide(error.what()));
         return false;
     }
@@ -750,24 +791,24 @@ void CloseLogReader() {
 // 并且 INFO 前面紧贴字母 m，会让 ClassifyLogLine 的整词匹配失败，整行就没有着色。
 // 转义序列全是 ASCII，不会和 UTF-8 多字节序列冲突，所以可以在字节层面处理；
 // 状态放在 g.ansiState 里，序列被拆在两次读取之间也不会漏。
-std::string StripAnsi(const std::string& in) {
+std::string StripAnsi(const std::string& in, int& state) {
     std::string out;
     out.reserve(in.size());
     for (const char c : in) {
         const unsigned char b = static_cast<unsigned char>(c);
-        switch (g.ansiState) {
+        switch (state) {
         case 0:
-            if (b == 0x1B) g.ansiState = 1;
+            if (b == 0x1B) state = 1;
             else out.push_back(c);
             break;
         case 1:  // ESC 之后：'[' 进入 CSI，其他双字节转义直接丢弃
-            g.ansiState = (b == '[') ? 2 : 0;
+            state = (b == '[') ? 2 : 0;
             break;
         case 2:  // CSI：参数/中间字节 0x20-0x3F，终止字节 0x40-0x7E
             if (b >= 0x40 && b <= 0x7E) {
-                g.ansiState = 0;
+                state = 0;
             } else if (b < 0x20 || b > 0x3F) {
-                g.ansiState = 0;  // 非法字节，放弃这个序列并保留该字节
+                state = 0;  // 非法字节，放弃这个序列并保留该字节
                 out.push_back(c);
             }
             break;
@@ -777,7 +818,7 @@ std::string StripAnsi(const std::string& in) {
 }
 
 void AppendDecodedLogData(std::string data) {
-    data = StripAnsi(data);
+    data = StripAnsi(data, g.ansiState);
     if (!g.utf8Carry.empty()) {
         std::string combined = std::move(g.utf8Carry);
         g.utf8Carry.clear();
@@ -815,15 +856,19 @@ void AppendDecodedLogData(std::string data) {
 void WriteConfiguredLog(const char* data, DWORD size) {
     if (g.logWriter == INVALID_HANDLE_VALUE) return;
 
+    // 日志文件里不保留颜色转义码，用任何编辑器打开都是干净文本。
+    const std::string clean = StripAnsi(std::string(data, size), g.logFileAnsiState);
+    const DWORD total = static_cast<DWORD>(clean.size());
+
     DWORD writtenTotal = 0;
-    while (writtenTotal < size) {
+    while (writtenTotal < total) {
         DWORD written = 0;
-        if (!WriteFile(g.logWriter, data + writtenTotal, size - writtenTotal,
+        if (!WriteFile(g.logWriter, clean.data() + writtenTotal, total - writtenTotal,
                        &written, nullptr) || written == 0) {
             const DWORD error = written == 0 ? ERROR_WRITE_FAULT : GetLastError();
             CloseHandle(g.logWriter);
             g.logWriter = INVALID_HANDLE_VALUE;
-            AppendLog(L"[Launcher] Could not write the configured log file. Error: " +
+            AppendLog(std::wstring(L"[Launcher] Could not write the configured log file. Error: ") +
                       std::to_wstring(error) + L"\r\n");
             return;
         }
@@ -927,7 +972,7 @@ void ReadProcessOutput() {
                 return;
             }
 
-            AppendLog(L"[Launcher] Could not read sing-box output. Error: " +
+            AppendLog(std::wstring(L"[Launcher] Could not read sing-box output. Error: ") +
                       std::to_wstring(error) + L"\r\n");
             CloseHandle(g.processOutputReader);
             g.processOutputReader = INVALID_HANDLE_VALUE;
@@ -946,7 +991,7 @@ void ReadProcessOutput() {
                 g.processOutputReader = INVALID_HANDLE_VALUE;
                 return;
             }
-            AppendLog(L"[Launcher] Could not read sing-box output. Error: " +
+            AppendLog(std::wstring(L"[Launcher] Could not read sing-box output. Error: ") +
                       std::to_wstring(error) + L"\r\n");
             CloseHandle(g.processOutputReader);
             g.processOutputReader = INVALID_HANDLE_VALUE;
@@ -965,6 +1010,7 @@ void ResetLogView() {
     g.logCurrentLinePrefix.clear();
     g.utf8Carry.clear();
     g.ansiState = 0;
+    g.logFileAnsiState = 0;
     g.logLastCR = false;
     g.logNeedsAlign = false;
 
@@ -1110,8 +1156,9 @@ bool StartProcess() {
     try {
         const fs::path workingDirectory = ResolvePath(g.config.workingDirectory);
         if (!fs::exists(workingDirectory) || !fs::is_directory(workingDirectory)) {
-            ShowError(L"Working directory does not exist:\r\n" +
-                      workingDirectory.wstring());
+            ShowError(std::wstring(L"Working directory does not exist:") + L"\r\n" +
+                      workingDirectory.wstring() + L"\r\n\r\n" +
+                      L"Check \"working_directory\" in launcher.json.");
             return false;
         }
 
@@ -1120,7 +1167,9 @@ bool StartProcess() {
         executable = fs::absolute(executable).lexically_normal();
 
         if (!fs::exists(executable) || !fs::is_regular_file(executable)) {
-            ShowError(L"Executable not found:\r\n" + executable.wstring());
+            ShowError(std::wstring(L"Executable not found:") +
+                      L"\r\n" + executable.wstring() + L"\r\n\r\n" +
+                      L"Check \"executable\" and \"working_directory\" in launcher.json.");
             return false;
         }
 
@@ -1138,8 +1187,13 @@ bool StartProcess() {
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
 
-            if (logHandle == INVALID_HANDLE_VALUE)
-                throw std::runtime_error("Cannot open configured log file");
+            if (logHandle == INVALID_HANDLE_VALUE) {
+                const DWORD openError = GetLastError();
+                throw std::runtime_error(
+                    "Cannot open configured log file (Windows error " +
+                    std::to_string(openError) + "): " +
+                    WideToUtf8(g.absoluteLogFile.wstring()));
+            }
         }
 
         SECURITY_ATTRIBUTES pipeSecurity{sizeof(pipeSecurity), nullptr, TRUE};
@@ -1202,8 +1256,12 @@ bool StartProcess() {
                 CloseHandle(logHandle);
                 logHandle = INVALID_HANDLE_VALUE;
             }
-            ShowError(L"CreateProcess failed. Error: " +
-                      std::to_wstring(createError));
+            std::wstring message = std::wstring(L"CreateProcess failed. Error: ") +
+                                   std::to_wstring(createError);
+            if (createError == ERROR_ELEVATION_REQUIRED)
+                message += std::wstring(L"\r\n\r\n") +
+                    L"This program requires administrator rights. Set \"run_as_admin\" to true in launcher.json.";
+            ShowError(message);
             return false;
         }
 
@@ -1220,7 +1278,7 @@ bool StartProcess() {
                 CloseHandle(logHandle);
                 logHandle = INVALID_HANDLE_VALUE;
             }
-            ShowError(L"CreateJobObject failed. Error: " +
+            ShowError(std::wstring(L"CreateJobObject failed. Error: ") +
                       std::to_wstring(error));
             return false;
         }
@@ -1238,7 +1296,7 @@ bool StartProcess() {
                 CloseHandle(logHandle);
                 logHandle = INVALID_HANDLE_VALUE;
             }
-            ShowError(L"AssignProcessToJobObject failed. Error: " +
+            ShowError(std::wstring(L"AssignProcessToJobObject failed. Error: ") +
                       std::to_wstring(error));
             return false;
         }
@@ -1256,7 +1314,7 @@ bool StartProcess() {
             TerminateJobObject(job, 1);
             WaitForSingleObject(pi.hProcess, 3000);
             CloseProcessHandles();
-            ShowError(L"ResumeThread failed. Error: " +
+            ShowError(std::wstring(L"ResumeThread failed. Error: ") +
                       std::to_wstring(error));
             return false;
         }
@@ -1483,8 +1541,18 @@ void DrawRoundRectAA(HDC dc, const RECT& r, double radius,
     const double hw = w / 2.0, hh = h / 2.0;
     radius = std::min(radius, std::min(hw, hh));
 
+    // 距边缘/圆角 2px 以外的内部像素一定是纯填充色，直接写入，省掉每像素的 sqrt。
+    // 大面板在每次重绘/拖动窗口时都会走这里。
+    const double innerX = hw - radius - 2.0;
+    const double innerY = hh - 2.0;
+    const std::uint32_t solid = Pack(cFill);
+
     for (int y = 0; y < h; ++y) {
         for (int x = 0; x < w; ++x) {
+            if (std::abs(x + 0.5 - hw) < innerX && std::abs(y + 0.5 - hh) < innerY) {
+                canvas.pixels[y * w + x] = solid;
+                continue;
+            }
             const double d = SdRoundRect(x + 0.5, y + 0.5, hw, hh, hw, hh, radius);
             Rgb c = Mix(cBg, cBorder, Coverage(d));
             c = Mix(c, cFill, Coverage(d + 1.0));
@@ -1568,6 +1636,13 @@ void NotifyParentClick(HWND hwnd) {
     SendMessageW(GetParent(hwnd), WM_COMMAND,
                  MAKEWPARAM(GetDlgCtrlID(hwnd), BN_CLICKED),
                  reinterpret_cast<LPARAM>(hwnd));
+}
+
+// Tab / Shift+Tab 在自绘控件之间切换焦点（主循环没有使用 IsDialogMessage）。
+void FocusNextControl(HWND from) {
+    HWND next = GetNextDlgTabItem(GetParent(from), from,
+                                  GetKeyState(VK_SHIFT) < 0 ? TRUE : FALSE);
+    if (next && next != from) SetFocus(next);
 }
 
 LRESULT CALLBACK SwitchProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -1658,6 +1733,10 @@ LRESULT CALLBACK SwitchProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case WM_KEYDOWN:
+        if (wParam == VK_TAB) {
+            FocusNextControl(hwnd);
+            return 0;
+        }
         if (wParam == VK_SPACE) {
             if (st) {
                 st->focus = true;
@@ -1668,6 +1747,10 @@ LRESULT CALLBACK SwitchProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             return 0;
         }
         break;
+    case WM_SETFOCUS:  // 用 Tab 切过来时显示焦点环；鼠标点击不显示
+        if (st) st->focus = GetKeyState(VK_TAB) < 0;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
     case WM_KILLFOCUS:
         if (st) st->focus = false;
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -1706,7 +1789,8 @@ LRESULT CALLBACK ButtonProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
             const COLORREF fill = st->pressed ? t.buttonPressed
                 : st->hover ? t.buttonHover : t.buttonFill;
-            DrawRoundRectAA(memory, rc, S(8), fill, t.buttonBorder, t.bg);
+            DrawRoundRectAA(memory, rc, S(8), fill,
+                            st->focus ? t.running : t.buttonBorder, t.bg);
 
             wchar_t text[64] = {};
             GetWindowTextW(hwnd, text, 64);
@@ -1757,6 +1841,24 @@ LRESULT CALLBACK ButtonProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         if (wasPressed && PtInRect(&client, point)) NotifyParentClick(hwnd);
         return 0;
     }
+    case WM_KEYDOWN:
+        if (wParam == VK_TAB) {
+            FocusNextControl(hwnd);
+            return 0;
+        }
+        if (wParam == VK_SPACE || wParam == VK_RETURN) {
+            if (!(lParam & (1 << 30))) NotifyParentClick(hwnd);  // 忽略按键自动重复
+            return 0;
+        }
+        break;
+    case WM_SETFOCUS:
+        if (st) st->focus = GetKeyState(VK_TAB) < 0;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case WM_KILLFOCUS:
+        if (st) st->focus = false;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
     case WM_CAPTURECHANGED:
         if (st) st->pressed = false;
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -2116,10 +2218,10 @@ bool ApplySavedLogFont() {
             g.monoFamily = *match;
         }
         return true;
-    } catch (const std::exception& error) {
-        ShowError(L"Could not load the saved log font:\r\n" +
-                  Utf8ToWide(error.what()));
-        return false;
+    } catch (const std::exception&) {
+        // 字体列表读取失败不应该让整个程序起不来：提示一下，继续用默认字体。
+        g.startupNotice += L"[Launcher] Could not check the saved log font; using the default font.\r\n";
+        return true;
     }
 }
 
@@ -2245,8 +2347,8 @@ bool SaveLogFontSetting(const std::wstring& family) {
         g.config.logFont = family;
         return true;
     } catch (const std::exception& error) {
-        ShowError(L"Could not save log font to launcher.json:\r\n" +
-                  Utf8ToWide(error.what()));
+        ShowError(std::wstring(L"Could not save log font to launcher.json:") +
+                  L"\r\n" + Utf8ToWide(error.what()));
         return false;
     }
 }
@@ -2296,7 +2398,8 @@ HICON CurrentTrayIcon() {
 
 const wchar_t* CurrentTrayTip() {
     return g.shuttingDown ? L"sing-box - Stopping..." :
-           g.running ? L"sing-box - Running" : L"sing-box - Stopped";
+           g.running ? L"sing-box - Running"
+                     : L"sing-box - Stopped";
 }
 
 void FillTrayData() {
@@ -2343,6 +2446,25 @@ void UpdateTrayIcon() {
         g.trayAdded = false;
         AddTrayIcon();
     }
+}
+
+// 托盘气泡通知（窗口藏在托盘里时，用来提示"进程意外退出"等重要事件）。
+void ShowTrayBalloon(const wchar_t* title, const wchar_t* text, bool error) {
+    if (!g.trayAdded) return;
+    NOTIFYICONDATAW data = g.tray;
+    data.uFlags = NIF_INFO;
+    data.dwInfoFlags = error ? NIIF_ERROR : (NIIF_INFO | NIIF_NOSOUND);
+    wcsncpy_s(data.szInfoTitle, title, _TRUNCATE);
+    wcsncpy_s(data.szInfo, text, _TRUNCATE);
+    Shell_NotifyIconW(NIM_MODIFY, &data);
+}
+
+// 退出码：普通值按十进制，崩溃类的大数（如 0xC0000005）按十六进制。
+std::wstring FormatExitCode(DWORD code) {
+    if (code < 0x10000) return std::to_wstring(code);
+    wchar_t buffer[16] = {};
+    swprintf_s(buffer, L"0x%08lX", static_cast<unsigned long>(code));
+    return buffer;
 }
 
 // ---------------------------------------------------------------------------
@@ -2620,7 +2742,8 @@ bool ShowLogFontPicker(HWND owner, std::wstring& selected) {
     try {
         state.families = EnumerateInstalledFonts();
     } catch (const std::exception& error) {
-        ShowError(L"Could not list installed fonts:\r\n" + Utf8ToWide(error.what()));
+        ShowError(std::wstring(L"Could not list installed fonts:") +
+                  L"\r\n" + Utf8ToWide(error.what()));
         return false;
     }
     if (state.families.empty()) {
@@ -2646,11 +2769,25 @@ bool ShowLogFontPicker(HWND owner, std::wstring& selected) {
         return false;
     }
 
+    // 按"客户区大小"反推窗口外框尺寸。直接写死外框大小的话，标题栏和边框会随
+    // DPI/系统主题占用不同高度，底部的 OK / Cancel 可能被挤到窗口外面。
+    const DWORD dialogStyle = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    const DWORD dialogExStyle = WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
+    RECT frame{0, 0, S(372), S(136)};
+    using AdjustWindowRectExForDpiFn = BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
+    const auto adjustForDpi = reinterpret_cast<AdjustWindowRectExForDpiFn>(
+        reinterpret_cast<void*>(GetProcAddress(
+            GetModuleHandleW(L"user32.dll"), "AdjustWindowRectExForDpi")));
+    if (!adjustForDpi ||
+        !adjustForDpi(&frame, dialogStyle, FALSE, dialogExStyle, static_cast<UINT>(g.dpi)))
+        AdjustWindowRectEx(&frame, dialogStyle, FALSE, dialogExStyle);
+
     HWND dialog = CreateWindowExW(
-        WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
+        dialogExStyle,
         kLogFontPickerClass, L"Log font",
-        WS_POPUP | WS_CAPTION | WS_SYSMENU,
-        CW_USEDEFAULT, CW_USEDEFAULT, S(390), S(150),
+        dialogStyle,
+        CW_USEDEFAULT, CW_USEDEFAULT,
+        frame.right - frame.left, frame.bottom - frame.top,
         owner, nullptr, g.instance, &state);
     if (!dialog) {
         ShowError(L"Could not create the log font picker window.");
@@ -2701,7 +2838,21 @@ COLORREF StatusColor() {
 void HideToTray() {
     AddTrayIcon();
     // 托盘图标不可用时绝不隐藏窗口，否则用户无法再打开它。
-    if (g.trayAdded) ShowWindow(g.window, SW_HIDE);
+    if (!g.trayAdded) return;
+
+    const bool wasVisible = IsWindowVisible(g.window) != FALSE;
+    ShowWindow(g.window, SW_HIDE);
+
+    // 每次运行只在第一次隐藏时提示一下，免得用户以为程序已经退出了。
+    static bool hinted = false;
+    if (wasVisible && !hinted) {
+        hinted = true;
+        ShowTrayBalloon(
+            L"sing-box Launcher",
+            g.running ? L"Still running in the tray."
+                      : L"Minimized to the tray.",
+            false);
+    }
 }
 
 void UpdateUI() {
@@ -2714,13 +2865,9 @@ void UpdateUI() {
     if (g.status) {
         SetWindowTextW(g.status,
             g.shuttingDown ? L"Stopping..." :
-            g.running ? L"Running" : L"Stopped");
+            g.running ? L"Running"
+                      : L"Stopped");
         InvalidateRect(g.status, nullptr, TRUE);
-    }
-    if (g.title) {
-        SetWindowTextW(g.title,
-            g.shuttingDown ? L"sing-box is stopping" :
-            g.running ? L"sing-box is running" : L"sing-box is stopped");
     }
     UpdateTrayIcon();
 }
@@ -2848,11 +2995,11 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
         const HINSTANCE inst = g.instance;
         constexpr DWORD kChild = WS_CHILD | WS_VISIBLE;
 
-        g.title = CreateWindowExW(0, L"STATIC", L"sing-box is stopped",
+        g.title = CreateWindowExW(0, L"STATIC", L"sing-box",
             kChild | SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS,
             0, 0, 10, 10, hwnd, nullptr, inst, nullptr);
         g.status = CreateWindowExW(0, L"STATIC", L"Stopped",
-            kChild | SS_LEFT | SS_NOPREFIX,
+            kChild | SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS,
             0, 0, 10, 10, hwnd, nullptr, inst, nullptr);
         g.toggle = CreateWindowExW(0, kToggleClass, L"",
             kChild | WS_TABSTOP, 0, 0, 10, 10, hwnd, id(1001), inst, nullptr);
@@ -2949,6 +3096,15 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
         SetBkColor(dc, t.bg);
         return reinterpret_cast<LRESULT>(g.bgBrush);
     }
+
+    case WM_KEYDOWN:
+        // 焦点还在窗口本身时按 Tab：把焦点交给第一个可操作的控件（再用 Tab 继续切换）。
+        if (wParam == VK_TAB) {
+            HWND first = GetNextDlgTabItem(hwnd, nullptr, GetKeyState(VK_SHIFT) < 0 ? TRUE : FALSE);
+            if (first) SetFocus(first);
+            return 0;
+        }
+        break;
 
     // 系统主题/配色变化：立即跟随（同时 WM_TIMER 里也会轮询，双保险）。
     case WM_SETTINGCHANGE:
@@ -3055,9 +3211,20 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
                 DWORD code = 0;
                 GetExitCodeProcess(g.process.hProcess, &code);
                 CloseProcessHandles();
-                AppendLog(L"\r\n========== sing-box exited (code " +
-                          std::to_wstring(code) + L") ==========\r\n");
+                const std::wstring codeText = FormatExitCode(code);
+                AppendLog(std::wstring(L"\r\n========== sing-box exited (code ") +
+                          codeText +
+                          L") ==========\r\n");
                 UpdateUI();
+
+                // 窗口藏在托盘里时，进程自己退出了用户是看不到的：弹个气泡提醒。
+                if (!IsWindowVisible(hwnd)) {
+                    const std::wstring detail =
+                        std::wstring(L"Exit code ") + codeText +
+                        L". See the log for details.";
+                    ShowTrayBalloon(L"sing-box has exited",
+                                    detail.c_str(), code != 0);
+                }
             }
 
             // 托盘图标不在时（启动时 Explorer 未就绪等）定期重试。
@@ -3077,10 +3244,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
             ExitApplication(true);
             return 0;
         }
-        AddTrayIcon();
-        if (g.trayAdded) {
-            ShowWindow(hwnd, SW_HIDE);
-        }
+        HideToTray();
         return 0;
 
     case WM_QUERYENDSESSION:
@@ -3148,6 +3312,16 @@ bool IsElevatedStartCommandLine(const wchar_t* commandLine) {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int showCommand) {
+    // 若清单文件没有声明 DPI 感知，这里兜底声明 Per-Monitor V2（已声明时调用会失败，忽略即可）。
+    // 必须在创建任何窗口之前完成。
+    if (HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
+        using SetProcessDpiAwarenessContextFn = BOOL(WINAPI*)(HANDLE);
+        const auto setContext = reinterpret_cast<SetProcessDpiAwarenessContextFn>(
+            reinterpret_cast<void*>(
+                GetProcAddress(user32, "SetProcessDpiAwarenessContext")));
+        if (setContext) setContext(reinterpret_cast<HANDLE>(static_cast<INT_PTR>(-4)));
+    }
+
     // 单实例：必须放在最前面，这样第二个实例不会读写配置、也不会弹任何对话框。
     const bool elevatedStart = IsElevatedStartCommandLine(commandLine);
     g.activateMessage = RegisterWindowMessageW(L"sing-box.Launcher.Activate");
@@ -3162,7 +3336,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int showCo
 
         if (!alreadyExists) {
             if (!candidate) {
-                ShowError(L"Could not create the single-instance mutex. Error: " +
+                ShowError(std::wstring(L"Could not create the single-instance mutex. Error: ") +
                           std::to_wstring(mutexError));
                 return 1;
             }
@@ -3206,7 +3380,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int showCo
     g.instance = instance;
     g.taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     LoadEmbeddedFonts(instance);   // 装入 resources/ 里编译进 exe 的字体
-    if (!ApplySavedLogFont()) return 1;
+    ApplySavedLogFont();           // 失败只会在日志里提示，不会阻止启动
     g.dpi = QueryDpi(nullptr);     // 先用系统 DPI 估算初始窗口大小
 
     INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES};
